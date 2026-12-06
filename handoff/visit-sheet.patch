@@ -1,0 +1,553 @@
+From 9bb3a2f368e06e94667bd95078d72a6e76dd7e3d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 6 Dec 2026 19:57:51 +0000
+Subject: [PATCH] fix(calendar): visit and block panels open as a pull-down
+ drawer on a phone
+
+On a phone the panel a tapped visit, hotel, pick-up or stop opens in was a
+sheet over the whole screen. It's now a drawer up from the bottom, as tall
+as it needs up to 70% of the screen, with the calendar visible behind it,
+the same handle as Add a stop to pull it down and close, a tap above to
+close, and it rides above the keyboard. Text, fields and buttons are bigger
+on a phone (16px fields, so iOS doesn't zoom on focus).
+
+In the visit panel the supplier's numbers are bags only, in one row:
+this year all clients, this year this client, 3 years this client, with
+the last visit on the line under them. The desktop hover card keeps the
+full list. The drag handle and keyboard logic move out of PhoneSheet so
+both drawers share them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01SZG4PZ8Z19aKLbsQBKqgs1
+---
+ src/components/calendar/BlockEditDialog.tsx   | 28 ++++---
+ src/components/calendar/HostPicker.tsx        |  2 +-
+ src/components/calendar/PhoneSheet.tsx        | 78 +++++++++++-------
+ .../calendar/SelectionPanel.test.tsx          | 81 +++++++++++++++++++
+ src/components/calendar/SelectionPanel.tsx    | 24 ++++--
+ src/components/calendar/SupplierCard.test.tsx | 19 ++++-
+ src/components/calendar/SupplierCard.tsx      | 38 +++++++--
+ src/components/calendar/VisitPopover.test.tsx |  2 +-
+ src/components/calendar/VisitPopover.tsx      | 22 ++---
+ 9 files changed, 226 insertions(+), 68 deletions(-)
+ create mode 100644 src/components/calendar/SelectionPanel.test.tsx
+
+diff --git a/src/components/calendar/BlockEditDialog.tsx b/src/components/calendar/BlockEditDialog.tsx
+index e7e9fd4..ab3593f 100644
+--- a/src/components/calendar/BlockEditDialog.tsx
++++ b/src/components/calendar/BlockEditDialog.tsx
+@@ -14,7 +14,9 @@ function toMin(value: string): number | undefined {
+ }
+ 
+ // The label is grey; the value inside it is ink, so it never reads as a placeholder.
+-const field = "mt-0.5 w-full rounded-md border border-cal-field-line bg-cal-card px-2 py-1.5 text-xs text-cal-ink [@media(hover:none)]:min-h-11";
++const field = "mt-0.5 w-full rounded-md border border-cal-field-line bg-cal-card px-2 py-1.5 text-base text-cal-ink sm:text-xs [@media(hover:none)]:min-h-11";
++// Bigger on a phone, where the panel is a drawer you hold in one hand.
++const label = "block text-sm text-cal-ink-3 sm:text-[11px]";
+ 
+ export default function BlockEditDialog({ item, days, onChangePlace, onClose }: { item: PlanItem; days: string[]; onChangePlace: () => void; onClose: () => void }) {
+   const router = useRouter();
+@@ -54,28 +56,28 @@ export default function BlockEditDialog({ item, days, onChangePlace, onClose }:
+   }
+ 
+   return (
+-    <SelectionPanel label={`Edit ${item.title}`}>
++    <SelectionPanel label={`Edit ${item.title}`} onClose={onClose}>
+       <div className="flex items-start">
+-        <p className="font-semibold">Edit {item.title}</p>
+-        <button onClick={onClose} className="ml-auto text-xs text-cal-ink-3 [@media(hover:none)]:min-h-11">Close</button>
++        <p className="text-lg font-semibold leading-snug sm:text-sm">Edit {item.title}</p>
++        <button onClick={onClose} className="ml-auto flex-none text-sm text-cal-ink-3 sm:text-xs [@media(hover:none)]:min-h-11">Close</button>
+       </div>
+-      <label className="mt-3 block text-[11px] text-cal-ink-3">Title
++      <label className={`mt-3 ${label}`}>Title
+         <input autoFocus value={title} onChange={(e) => setTitle(e.target.value)} className={field} />
+       </label>
+       <div className="mt-2 flex items-center gap-2">
+-        <p className="min-w-0 flex-1 truncate text-xs">{item.place?.label ?? "No place"}</p>
+-        <button onClick={onChangePlace} className="flex-none text-xs text-accent hover:underline [@media(hover:none)]:min-h-11">Change place…</button>
++        <p className="min-w-0 flex-1 truncate text-sm sm:text-xs">{item.place?.label ?? "No place"}</p>
++        <button onClick={onChangePlace} className="flex-none text-sm text-accent hover:underline sm:text-xs [@media(hover:none)]:min-h-11">Change place…</button>
+       </div>
+-      <label className="mt-2 block text-[11px] text-cal-ink-3">Day
++      <label className={`mt-2 ${label}`}>Day
+         <select value={day} onChange={(e) => setDay(e.target.value)} className={field}>
+           {days.map((d) => <option key={d} value={d}>{formatShortDate(d)}</option>)}
+         </select>
+       </label>
+       <div className="mt-2 flex gap-2">
+-        <label className="block flex-1 text-[11px] text-cal-ink-3">Starts
++        <label className={`flex-1 ${label}`}>Starts
+           <input type="time" value={starts} onChange={(e) => changeStarts(e.target.value)} className={field} />
+         </label>
+-        <label className="block flex-1 text-[11px] text-cal-ink-3">Ends
++        <label className={`flex-1 ${label}`}>Ends
+           <input
+             type="time"
+             value={ends}
+@@ -87,11 +89,11 @@ export default function BlockEditDialog({ item, days, onChangePlace, onClose }:
+           />
+         </label>
+       </div>
+-      <label className="mt-2 block text-[11px] text-cal-ink-3">Notes
++      <label className={`mt-2 ${label}`}>Notes
+         <textarea value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Staff only" rows={3} className={field} />
+       </label>
+-      {error && <p className="mt-2 text-xs text-cal-error-ink">{error}</p>}
+-      <button disabled={pending} onClick={save} className="mt-3 w-full rounded-md bg-brand py-1.5 text-xs font-semibold text-white disabled:opacity-60 [@media(hover:none)]:min-h-11">
++      {error && <p className="mt-2 text-sm text-cal-error-ink sm:text-xs">{error}</p>}
++      <button disabled={pending} onClick={save} className="mt-3 w-full rounded-md bg-brand py-1.5 text-sm font-semibold text-white disabled:opacity-60 sm:text-xs [@media(hover:none)]:min-h-11">
+         Save
+       </button>
+     </SelectionPanel>
+diff --git a/src/components/calendar/HostPicker.tsx b/src/components/calendar/HostPicker.tsx
+index cbb9c5f..f0b015a 100644
+--- a/src/components/calendar/HostPicker.tsx
++++ b/src/components/calendar/HostPicker.tsx
+@@ -102,7 +102,7 @@ export default function HostPicker({ itemId, companyId, value, onChange, disable
+         value={value}
+         disabled={disabled}
+         onChange={(e) => (e.target.value === ADD ? (setAdding(true), setMessage(null)) : onChange(e.target.value))}
+-        className="mt-2 w-full rounded-md border border-cal-field-line px-2 py-1.5 text-xs [@media(hover:none)]:min-h-11"
++        className="mt-2 w-full rounded-md border border-cal-field-line px-2 py-1.5 text-base sm:text-xs [@media(hover:none)]:min-h-11"
+       >
+         <option value="">No host yet</option>
+         {groups.map((g) =>
+diff --git a/src/components/calendar/PhoneSheet.tsx b/src/components/calendar/PhoneSheet.tsx
+index 7863e3e..c754cdd 100644
+--- a/src/components/calendar/PhoneSheet.tsx
++++ b/src/components/calendar/PhoneSheet.tsx
+@@ -10,7 +10,7 @@ export const CLOSE_DRAG_PX = 80;
+  * page without shrinking it, so a drawer fixed to the bottom would sit under it. 0 without a keyboard, and
+  * where visualViewport doesn't exist.
+  */
+-function useKeyboardInset(): number {
++export function useKeyboardInset(): number {
+   const [inset, setInset] = useState(0);
+   useEffect(() => {
+     const vv = window.visualViewport;
+@@ -27,12 +27,11 @@ function useKeyboardInset(): number {
+   return inset;
+ }
+ 
+-// The drawer's search and lunch panels (Add a stop, Add a company visit, Lunch, Hotel for this night, Change
+-// place) on a phone: a drawer over the bottom half of the screen, above the keyboard when it's up, with a
+-// handle to pull it down and away; a tap on the dimmed calendar above closes it too. From `sm` up the wrapper
+-// is display: contents, and the panel stays in the side drawer. The panel drops its own frame on a phone.
+-export default function PhoneSheet({ onClose, children }: { onClose: () => void; children: React.ReactNode }) {
+-  const keyboard = useKeyboardInset();
++/**
++ * A phone drawer's pull-down handle: `handle` goes on the handle, `drawer` on the drawer, which follows the
++ * finger down (never up) and springs back, or closes once pulled past CLOSE_DRAG_PX.
++ */
++export function usePullToClose(onClose: () => void) {
+   // How far the handle has been pulled down, while it's held.
+   const [pulled, setPulled] = useState<number | null>(null);
+   const from = useRef<number | null>(null);
+@@ -44,35 +43,56 @@ export default function PhoneSheet({ onClose, children }: { onClose: () => void;
+     if (moved > CLOSE_DRAG_PX) onClose();
+   }
+ 
++  const handle: React.HTMLAttributes<HTMLDivElement> = {
++    onPointerDown: (e) => {
++      from.current = e.clientY;
++      e.currentTarget.setPointerCapture?.(e.pointerId);
++      setPulled(0);
++    },
++    onPointerMove: (e) => {
++      if (from.current !== null) setPulled(Math.max(0, e.clientY - from.current));
++    },
++    onPointerUp: (e) => release(e.clientY),
++    onPointerCancel: () => release(null),
++  };
++  const drawer: React.CSSProperties = {
++    transform: pulled ? `translateY(${pulled}px)` : undefined,
++    transition: pulled === null ? "transform 150ms ease-out" : undefined,
++  };
++  return { handle, drawer };
++}
++
++/** The bar at the top of a phone drawer, pulled down to close it. Hidden from `sm` up. */
++export function SheetHandle(props: React.HTMLAttributes<HTMLDivElement>) {
++  return (
++    <div
++      data-sheet-handle=""
++      aria-hidden
++      {...props}
++      className="flex h-8 flex-none cursor-grab touch-none items-center justify-center sm:hidden"
++    >
++      <span className="h-1.5 w-10 rounded-full bg-cal-ink-3/60" />
++    </div>
++  );
++}
++
++// The drawer's search and lunch panels (Add a stop, Add a company visit, Lunch, Hotel for this night, Change
++// place) on a phone: a drawer over the bottom half of the screen, above the keyboard when it's up, with a
++// handle to pull it down and away; a tap on the dimmed calendar above closes it too. From `sm` up the wrapper
++// is display: contents, and the panel stays in the side drawer. The panel drops its own frame on a phone.
++export default function PhoneSheet({ onClose, children }: { onClose: () => void; children: React.ReactNode }) {
++  const keyboard = useKeyboardInset();
++  const pull = usePullToClose(onClose);
++
+   return (
+     <>
+       <div aria-hidden onClick={onClose} className="fixed inset-0 z-40 bg-black/40 sm:hidden" />
+       <div
+         data-phone-sheet=""
+-        style={{
+-          bottom: keyboard || undefined,
+-          transform: pulled ? `translateY(${pulled}px)` : undefined,
+-          transition: pulled === null ? "transform 150ms ease-out" : undefined,
+-        }}
++        style={{ bottom: keyboard || undefined, ...pull.drawer }}
+         className="fixed inset-x-0 bottom-0 z-40 flex h-[50dvh] flex-col rounded-t-2xl border border-b-0 border-cal-border bg-cal-panel shadow-xl sm:contents"
+       >
+-        <div
+-          data-sheet-handle=""
+-          aria-hidden
+-          onPointerDown={(e) => {
+-            from.current = e.clientY;
+-            e.currentTarget.setPointerCapture?.(e.pointerId);
+-            setPulled(0);
+-          }}
+-          onPointerMove={(e) => {
+-            if (from.current !== null) setPulled(Math.max(0, e.clientY - from.current));
+-          }}
+-          onPointerUp={(e) => release(e.clientY)}
+-          onPointerCancel={() => release(null)}
+-          className="flex h-8 flex-none cursor-grab touch-none items-center justify-center sm:hidden"
+-        >
+-          <span className="h-1.5 w-10 rounded-full bg-cal-ink-3/60" />
+-        </div>
++        <SheetHandle {...pull.handle} />
+         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-16 sm:contents">{children}</div>
+       </div>
+     </>
+diff --git a/src/components/calendar/SelectionPanel.test.tsx b/src/components/calendar/SelectionPanel.test.tsx
+new file mode 100644
+index 0000000..0990b85
+--- /dev/null
++++ b/src/components/calendar/SelectionPanel.test.tsx
+@@ -0,0 +1,81 @@
++// @vitest-environment jsdom
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
++import SelectionPanel from "./SelectionPanel";
++import { CLOSE_DRAG_PX } from "./PhoneSheet";
++
++// jsdom has no PointerEvent: a MouseEvent carries clientY.
++class TestPointerEvent extends MouseEvent {
++  pointerId: number;
++  constructor(type: string, init: PointerEventInit = {}) {
++    super(type, init);
++    this.pointerId = init.pointerId ?? 1;
++  }
++}
++
++describe("SelectionPanel", () => {
++  const Original = window.PointerEvent;
++  beforeEach(() => {
++    window.PointerEvent = TestPointerEvent as unknown as typeof PointerEvent;
++  });
++  afterEach(() => {
++    cleanup();
++    window.PointerEvent = Original;
++    Object.defineProperty(window, "visualViewport", { value: undefined, configurable: true });
++  });
++
++  const setup = () => {
++    const onClose = vi.fn();
++    const { container } = render(
++      <SelectionPanel label="Visit Cooxupé" onClose={onClose}>
++        <p>Cooxupé</p>
++      </SelectionPanel>,
++    );
++    const panel = screen.getByRole("dialog", { name: "Visit Cooxupé" });
++    const handle = container.querySelector<HTMLElement>("[data-sheet-handle]")!;
++    return { onClose, panel, handle, backdrop: container.firstElementChild as HTMLElement };
++  };
++
++  it("on a phone is a drawer up to 70% of the screen, not the whole of it", () => {
++    const { panel } = setup();
++    expect(panel.className).toMatch(/\bbottom-\(--kb\)/);
++    expect(panel.className).toMatch(/max-h-\[min\(70dvh/);
++    expect(panel.className).not.toMatch(/\btop-/);
++  });
++
++  it("closes when its handle is pulled down far enough", () => {
++    const { onClose, panel, handle } = setup();
++    fireEvent.pointerDown(handle, { clientY: 400 });
++    fireEvent.pointerMove(handle, { clientY: 400 + CLOSE_DRAG_PX + 20 });
++    expect(panel.style.transform).toBe(`translateY(${CLOSE_DRAG_PX + 20}px)`);
++    fireEvent.pointerUp(handle, { clientY: 400 + CLOSE_DRAG_PX + 20 });
++    expect(onClose).toHaveBeenCalledTimes(1);
++  });
++
++  it("springs back after a short pull", () => {
++    const { onClose, panel, handle } = setup();
++    fireEvent.pointerDown(handle, { clientY: 400 });
++    fireEvent.pointerMove(handle, { clientY: 430 });
++    fireEvent.pointerUp(handle, { clientY: 430 });
++    expect(onClose).not.toHaveBeenCalled();
++    expect(panel.style.transform).toBe("");
++  });
++
++  it("closes on a tap on the dimmed calendar above it", () => {
++    const { onClose, backdrop } = setup();
++    fireEvent.click(backdrop);
++    expect(onClose).toHaveBeenCalledTimes(1);
++  });
++
++  it("rides above the on-screen keyboard", () => {
++    const vv = Object.assign(new EventTarget(), { height: window.innerHeight, offsetTop: 0 });
++    Object.defineProperty(window, "visualViewport", { value: vv, configurable: true });
++    const { panel } = setup();
++    expect(panel.style.getPropertyValue("--kb")).toBe("0px");
++    act(() => {
++      vv.height = window.innerHeight - 300;
++      vv.dispatchEvent(new Event("resize"));
++    });
++    expect(panel.style.getPropertyValue("--kb")).toBe("300px");
++  });
++});
+diff --git a/src/components/calendar/SelectionPanel.tsx b/src/components/calendar/SelectionPanel.tsx
+index 0543775..008b8ae 100644
+--- a/src/components/calendar/SelectionPanel.tsx
++++ b/src/components/calendar/SelectionPanel.tsx
+@@ -1,16 +1,26 @@
+-// The panel a clicked visit or block opens in. On a phone: a sheet over the whole screen but a strip at the
+-// top, over a dimmed calendar; the extra bottom padding lets the last button scroll clear of Safari's
+-// floating address bar. From `sm` up: a panel in the bottom-right corner, the calendar still usable beside it.
+-export default function SelectionPanel({ label, children }: { label: string; children: React.ReactNode }) {
++"use client";
++
++import { SheetHandle, useKeyboardInset, usePullToClose } from "./PhoneSheet";
++
++// The panel a clicked visit or block opens in. On a phone: a drawer up from the bottom, as tall as it needs up
++// to 70% of the screen, over the dimmed calendar, with a handle to pull it down and away; a tap on the
++// calendar above closes it too. It rides above the keyboard when that's up. From `sm` up: a panel in the
++// bottom-right corner, the calendar still usable beside it.
++export default function SelectionPanel({ label, onClose, children }: { label: string; onClose: () => void; children: React.ReactNode }) {
++  const keyboard = useKeyboardInset();
++  const pull = usePullToClose(onClose);
++
+   return (
+     <>
+-      <div aria-hidden className="fixed inset-0 z-40 bg-black/50 sm:hidden" />
++      <div aria-hidden onClick={onClose} className="fixed inset-0 z-40 bg-black/40 sm:hidden" />
+       <div
+         role="dialog"
+         aria-label={label}
+-        className="fixed inset-x-0 bottom-0 top-3 z-40 overflow-y-auto rounded-t-2xl border border-cal-border bg-cal-card p-4 pb-16 text-sm shadow-xl sm:left-auto sm:right-4 sm:top-auto sm:bottom-4 sm:max-h-[calc(100dvh-5rem)] sm:w-80 sm:rounded-xl sm:pb-4 lg:bottom-10"
++        style={{ "--kb": `${keyboard}px`, ...pull.drawer } as React.CSSProperties}
++        className="fixed inset-x-0 bottom-(--kb) z-40 flex max-h-[min(70dvh,calc(100dvh_-_var(--kb)_-_0.75rem))] flex-col rounded-t-2xl border border-b-0 border-cal-border bg-cal-card text-base shadow-xl sm:left-auto sm:right-4 sm:bottom-4 sm:max-h-[calc(100dvh-5rem)] sm:w-80 sm:rounded-xl sm:border-b sm:text-sm lg:bottom-10"
+       >
+-        {children}
++        <SheetHandle {...pull.handle} />
++        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-[max(2rem,env(safe-area-inset-bottom))] sm:p-4">{children}</div>
+       </div>
+     </>
+   );
+diff --git a/src/components/calendar/SupplierCard.test.tsx b/src/components/calendar/SupplierCard.test.tsx
+index 5841eb2..6353d30 100644
+--- a/src/components/calendar/SupplierCard.test.tsx
++++ b/src/components/calendar/SupplierCard.test.tsx
+@@ -63,13 +63,30 @@ describe("SupplierCard", () => {
+ 
+   it("in the visit panel: no name or town (the panel's heading gives them) and no frame, so it spans the panel", async () => {
+     const { container } = render(<SupplierCard companyId="c1" tripKey="K" host={null} inPanel />);
+-    await screen.findByText(`${year}, all clients`);
++    await screen.findByText("12,400");
+     expect(screen.queryByText("EXPOCACCER")).toBeNull();
+     expect(screen.queryByText("Patrocínio, MG")).toBeNull();
+     const root = container.firstElementChild as HTMLElement;
+     expect(root.className).not.toMatch(/\bborder\b|\bp-3\.5\b|\brounded-xl\b/);
+   });
+ 
++  it("in the visit panel: the bags only, in one row of three, then the last visit", async () => {
++    const { container } = render(<SupplierCard companyId="c1" tripKey="K" host={null} inPanel />);
++    await screen.findByText("12,400");
++    const cells = [...container.querySelectorAll("[data-figures] > div")].map((c) => c.textContent);
++    expect(cells).toEqual([`${year}all clients12,400`, `${year}this client3,200`, "3 yearsthis client8,800"]);
++    // No contract counts and no long list of figures.
++    expect(document.body.textContent).not.toMatch(/contract/);
++    expect(screen.queryByText(`${year}, all clients`)).toBeNull();
++    expect(document.body.textContent).toMatch(/Last visit: Mar 2025 · Staff only/);
++  });
++
++  it("in the visit panel: a million bags or more shortens to 1.2M", async () => {
++    fetchMock.mockResolvedValue(new Response(JSON.stringify({ stats: { ...stats, bagsYearAll: 1_234_567 } }), { status: 200 }));
++    render(<SupplierCard companyId="c3" tripKey="K" host={null} inPanel />);
++    expect((await screen.findByText("1.2M")).title).toBe("1,234,567 bags");
++  });
++
+   it("on its own: framed, with the name and town", async () => {
+     const { container } = render(<SupplierCard companyId="c1" tripKey="K" host={null} />);
+     await screen.findByText("EXPOCACCER");
+diff --git a/src/components/calendar/SupplierCard.tsx b/src/components/calendar/SupplierCard.tsx
+index 7f23c71..d4064fe 100644
+--- a/src/components/calendar/SupplierCard.tsx
++++ b/src/components/calendar/SupplierCard.tsx
+@@ -52,6 +52,9 @@ export function useSupplierStats(companyId: string, tripKey: string): SupplierSt
+ }
+ 
+ const num = (n: number) => n.toLocaleString("en-US");
++// A third of a phone's width holds six figures; from a million up, 1.2M.
++const shortNum = (n: number) =>
++  n >= 1_000_000 ? new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(n) : num(n);
+ const plural = (n: number, word: string) => `${num(n)} ${word}${n === 1 ? "" : "s"}`;
+ 
+ function lastVisitLabel(date: string | null): string {
+@@ -73,6 +76,19 @@ function Figure({ label, value }: { label: string; value: string }) {
+   );
+ }
+ 
++// One of the three figures in a row, in the visit panel: when and whose over the number of bags.
++function Tally({ when, who, bags }: { when: string; who: string; bags: number }) {
++  return (
++    <div className="min-w-0">
++      <div className="text-xs leading-tight text-cal-ink-3 sm:text-[11px]">
++        <span className="block">{when}</span>
++        <span className="block">{who}</span>
++      </div>
++      <div title={`${num(bags)} bags`} className="mt-1 text-xl font-semibold tabular-nums sm:text-base">{shortNum(bags)}</div>
++    </div>
++  );
++}
++
+ export default function SupplierCard({
+   companyId,
+   tripKey,
+@@ -97,10 +113,10 @@ export default function SupplierCard({
+     <div className={`w-full text-cal-ink ${inPanel ? "" : "rounded-xl border border-cal-border bg-cal-card p-3.5"}`}>
+       {!inPanel && data && <div className="text-sm font-semibold">{data.name}</div>}
+       {!inPanel && place && <div className="text-[11px] text-cal-ink-3">{place}</div>}
+-      <div className={`${inPanel ? "" : "mt-2 "}flex items-center gap-2 rounded-lg bg-cal-hl px-2 py-1.5`}>
++      <div className={`${inPanel ? "px-3 py-1.5 sm:px-2" : "mt-2 px-2 py-1.5"} flex items-center gap-2 rounded-lg bg-cal-hl`}>
+         {hostPicker ? (
+           <div className="min-w-0 flex-1">
+-            <div className="text-[11px] text-cal-ink-3">Hosted by</div>
++            <div className={inPanel ? "text-xs text-cal-ink-3 sm:text-[11px]" : "text-[11px] text-cal-ink-3"}>Hosted by</div>
+             {hostPicker}
+           </div>
+         ) : host ? (
+@@ -115,7 +131,19 @@ export default function SupplierCard({
+           <div className="text-[12.5px] text-cal-ink-2">No host chosen yet</div>
+         )}
+       </div>
+-      {data ? (
++      {data && inPanel ? (
++        // In the panel, the bags only, in one row: everyone this year, this trip's client this year, and over three years.
++        <>
++          <div data-figures="" className="mt-3 grid grid-cols-3 gap-3">
++            <Tally when={year} who="all clients" bags={data.bagsYearAll} />
++            <Tally when={year} who="this client" bags={data.bagsYearClients} />
++            <Tally when="3 years" who="this client" bags={data.bags3yClients} />
++          </div>
++          <div className="mt-3 border-t border-cal-line pt-2 text-xs text-cal-ink-3 sm:text-[11px]">
++            In bags · Last visit: <span className="font-semibold text-cal-ink-2">{lastVisitLabel(data.lastVisit)}</span> · Staff only
++          </div>
++        </>
++      ) : data ? (
+         <div className="mt-2.5 grid gap-2">
+           <Figure label={`${year}, all clients`} value={`${plural(data.bagsYearAll, "bag")} · ${plural(data.contractsYearAll, "contract")}`} />
+           <Figure label={`${year}, this client`} value={`${plural(data.bagsYearClients, "bag")} · ${plural(data.contractsYearClients, "contract")}`} />
+@@ -123,9 +151,9 @@ export default function SupplierCard({
+           <Figure label="Last visit" value={lastVisitLabel(data.lastVisit)} />
+         </div>
+       ) : (
+-        <p className="mt-2.5 text-[11px] text-cal-ink-3">{stats === "loading" ? "Loading…" : "Couldn't load the numbers."}</p>
++        <p className={`mt-2.5 text-cal-ink-3 ${inPanel ? "text-sm sm:text-[11px]" : "text-[11px]"}`}>{stats === "loading" ? "Loading…" : "Couldn't load the numbers."}</p>
+       )}
+-      <div className="mt-2.5 border-t border-cal-line pt-2 text-[11px] text-cal-ink-3">Staff only · from sys contracts</div>
++      {!(data && inPanel) && <div className="mt-2.5 border-t border-cal-line pt-2 text-[11px] text-cal-ink-3">Staff only · from sys contracts</div>}
+     </div>
+   );
+ }
+diff --git a/src/components/calendar/VisitPopover.test.tsx b/src/components/calendar/VisitPopover.test.tsx
+index 2b3034c..9b34935 100644
+--- a/src/components/calendar/VisitPopover.test.tsx
++++ b/src/components/calendar/VisitPopover.test.tsx
+@@ -87,7 +87,7 @@ describe("VisitPopover", () => {
+       url.startsWith("/api/suppliers/") ? { ok: true, status: 200, json: async () => ({ stats }) } : base(url),
+     ));
+     render(<VisitPopover item={item} tripKey="K" onClose={() => {}} />);
+-    await screen.findByText("1 bag · 1 contract");
++    await screen.findByText("3 years");
+     expect(screen.getAllByText("Cooxupé")).toHaveLength(1);
+     expect(screen.queryByText("Guaxupé, MG")).toBeNull();
+   });
+diff --git a/src/components/calendar/VisitPopover.tsx b/src/components/calendar/VisitPopover.tsx
+index 9ed1038..5d7c714 100644
+--- a/src/components/calendar/VisitPopover.tsx
++++ b/src/components/calendar/VisitPopover.tsx
+@@ -35,19 +35,19 @@ export default function VisitPopover({ item, tripKey, onClose }: { item: PlanIte
+   }, [item.companyId]);
+ 
+   return (
+-    <SelectionPanel label={`Visit ${item.title}`}>
++    <SelectionPanel label={`Visit ${item.title}`} onClose={onClose}>
+       <div className="flex items-start gap-3">
+         <div className="min-w-0">
+-          <p className="font-semibold">{item.title}</p>
+-          {item.day && <p className="text-xs font-medium text-cal-ink-2">{formatWhen(item.day, item.startMin, item.endMin)}</p>}
+-          {item.place?.town && <p className="text-xs text-cal-ink-3">{item.place.town}{item.locationPrecision === "city" && " (town centre, no exact address)"}</p>}
++          <p className="text-lg font-semibold leading-snug sm:text-sm">{item.title}</p>
++          {item.day && <p className="text-sm font-medium text-cal-ink-2 sm:text-xs">{formatWhen(item.day, item.startMin, item.endMin)}</p>}
++          {item.place?.town && <p className="text-sm text-cal-ink-3 sm:text-xs">{item.place.town}{item.locationPrecision === "city" && " (town centre, no exact address)"}</p>}
+           {item.kind === "visit" && item.companyId && (
+-            <button type="button" onClick={() => setAddressOpen(true)} className="text-xs text-accent hover:underline [@media(hover:none)]:min-h-11">
++            <button type="button" onClick={() => setAddressOpen(true)} className="text-sm text-accent hover:underline sm:text-xs [@media(hover:none)]:-my-2 [@media(hover:none)]:py-2">
+               {item.locationPrecision === "address" ? "Edit address" : "Add address"}
+             </button>
+           )}
+         </div>
+-        <button onClick={onClose} className="ml-auto flex-none text-xs text-cal-ink-3 [@media(hover:none)]:min-h-11">Close</button>
++        <button onClick={onClose} className="ml-auto flex-none text-sm text-cal-ink-3 sm:text-xs [@media(hover:none)]:min-h-11">Close</button>
+       </div>
+       {item.companyId && (
+         // No hover on touch screens: the supplier card shows here instead, under the heading that names the visit.
+@@ -65,7 +65,7 @@ export default function VisitPopover({ item, tripKey, onClose }: { item: PlanIte
+             role="radio"
+             aria-checked={status === o.value}
+             onClick={() => setStatus(o.value)}
+-            className={`flex-1 rounded-md border px-2 py-1 text-xs ${status === o.value ? "border-brand bg-brand text-white" : "border-cal-field-line"}`}
++            className={`flex-1 rounded-md border px-2 py-1 text-sm sm:text-xs [@media(hover:none)]:min-h-11 ${status === o.value ? "border-brand bg-brand text-white" : "border-cal-field-line"}`}
+           >
+             {o.label}
+           </button>
+@@ -75,11 +75,11 @@ export default function VisitPopover({ item, tripKey, onClose }: { item: PlanIte
+         value={note}
+         onChange={(e) => setNote(e.target.value)}
+         placeholder="Note, e.g. confirmed by João on WhatsApp"
+-        className="mt-2 w-full rounded-md border border-cal-field-line px-2 py-1.5 text-xs"
++        className="mt-2 w-full rounded-md border border-cal-field-line px-2 py-1.5 text-base sm:text-xs [@media(hover:none)]:min-h-11"
+       />
+       {sites.length > 1 && (
+         <select
+-          className="mt-2 w-full rounded-md border border-cal-field-line px-2 py-1.5 text-xs"
++          className="mt-2 w-full rounded-md border border-cal-field-line px-2 py-1.5 text-base sm:text-xs [@media(hover:none)]:min-h-11"
+           defaultValue=""
+           onChange={(e) =>
+             e.target.value &&
+@@ -96,7 +96,7 @@ export default function VisitPopover({ item, tripKey, onClose }: { item: PlanIte
+           ))}
+         </select>
+       )}
+-      {error && <p className="mt-2 text-xs text-cal-error-ink">{error}</p>}
++      {error && <p className="mt-2 text-sm text-cal-error-ink sm:text-xs">{error}</p>}
+       <button
+         disabled={pending}
+         onClick={() =>
+@@ -107,7 +107,7 @@ export default function VisitPopover({ item, tripKey, onClose }: { item: PlanIte
+             onClose();
+           })
+         }
+-        className="mt-3 w-full rounded-md bg-brand py-1.5 text-xs font-semibold text-white disabled:opacity-60"
++        className="mt-3 w-full rounded-md bg-brand py-1.5 text-sm font-semibold text-white disabled:opacity-60 sm:text-xs [@media(hover:none)]:min-h-11"
+       >
+         {pending ? "Saving…" : "Save"}
+       </button>
+-- 
+2.43.0
+
