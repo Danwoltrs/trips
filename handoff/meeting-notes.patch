@@ -1,0 +1,2669 @@
+From 805320ade270e95d72061e2a2f238a9867abed77 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 20:03:43 +0000
+Subject: [PATCH] feat(notes): meeting notes on the trip page
+
+Notes outside the company visits: in the car, over dinner, between
+meetings. Each day card gets a Meetings part; staff write on today and
+the days before, and during the trip today's card always shows.
+
+- A meeting note has an optional title ("What was it?") and an optional
+  company ("With"), and a "Who can read" choice: Wolthers only (the
+  default) or Everyone on the trip.
+- Same screen as a visit note: kept on the phone at once, recordings,
+  live transcript, photos, sections and note types.
+- Stored in company_visit_notes with kind 'meeting', no plan item, and
+  an audience. Clients on the trip read only the "Everyone on the trip"
+  ones; link-only visitors read none.
+- Server works out each anchor (a visit's id, or meeting:<trip>:<day>)
+  in lib/notes/place.ts, so the save, recording and live routes take
+  both.
+
+SQL first: supabase/migrations/20261214_meeting_notes.sql.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01SZG4PdEbVfQQngnTkZQRNo
+---
+ ...026-12-14-meeting-notes-on-trips-design.md |  60 ++++++
+ src/app/api/visit-notes/live/route.test.ts    |  14 ++
+ src/app/api/visit-notes/live/route.ts         |  28 ++-
+ src/app/api/visit-notes/route.test.ts         |  29 +++
+ src/app/api/visit-notes/route.ts              |  43 ++--
+ src/app/dev/notes/page.tsx                    |  47 +++++
+ src/app/dev/trip/page.tsx                     |  13 +-
+ src/app/trips/[key]/note-actions.test.ts      |  80 ++++++++
+ src/app/trips/[key]/note-actions.ts           |  40 ++--
+ src/app/trips/[key]/page.test.tsx             | 102 +++++++++-
+ src/app/trips/[key]/page.tsx                  |  23 ++-
+ src/app/trips/[key]/recording-actions.test.ts |  26 +++
+ src/app/trips/[key]/recording-actions.ts      |  39 ++--
+ src/components/calendar/CalendarPage.test.tsx |   2 +-
+ src/components/calendar/VisitPopover.test.tsx |   2 +
+ .../itinerary/ItineraryPage.test.tsx          |   2 +
+ src/components/itinerary/ItineraryPage.tsx    |  47 ++++-
+ src/components/notes/CropEstimateBox.test.tsx |   2 +
+ src/components/notes/MeetingDetails.tsx       | 187 ++++++++++++++++++
+ src/components/notes/NoteReader.test.tsx      |   2 +
+ src/components/notes/NoteReader.tsx           |   4 +-
+ src/components/notes/NoteRow.test.tsx         |  31 +++
+ src/components/notes/NoteRow.tsx              |  17 +-
+ src/components/notes/NoteTimers.test.tsx      |   2 +-
+ src/components/notes/NoteWriter.test.tsx      |  72 +++++++
+ src/components/notes/NoteWriter.tsx           |  44 ++++-
+ src/components/notes/VisitNotes.test.tsx      |  45 +++++
+ src/components/notes/VisitNotes.tsx           |  22 ++-
+ src/lib/notes/access.test.ts                  |  33 ++++
+ src/lib/notes/access.ts                       |  17 +-
+ src/lib/notes/anchor.test.ts                  |  49 +++++
+ src/lib/notes/anchor.ts                       |  35 ++++
+ src/lib/notes/load.test.ts                    |  50 ++++-
+ src/lib/notes/load.ts                         |  94 +++++++--
+ src/lib/notes/note-rows.ts                    |  34 ----
+ src/lib/notes/note-store.ts                   |   4 +-
+ src/lib/notes/note-sync.ts                    |   1 +
+ src/lib/notes/place.ts                        | 173 ++++++++++++++++
+ src/lib/notes/types.ts                        |  18 +-
+ src/lib/notes/use-note-session.sync.test.tsx  |   2 +-
+ src/lib/notes/use-note-session.test.tsx       |   2 +-
+ src/lib/notes/use-note-session.ts             |  36 +++-
+ .../migrations/20261214_meeting_notes.sql     |  31 +++
+ 43 files changed, 1438 insertions(+), 166 deletions(-)
+ create mode 100644 docs/superpowers/specs/2026-12-14-meeting-notes-on-trips-design.md
+ create mode 100644 src/components/notes/MeetingDetails.tsx
+ create mode 100644 src/lib/notes/anchor.test.ts
+ create mode 100644 src/lib/notes/anchor.ts
+ create mode 100644 src/lib/notes/place.ts
+ create mode 100644 supabase/migrations/20261214_meeting_notes.sql
+
+diff --git a/docs/superpowers/specs/2026-12-14-meeting-notes-on-trips-design.md b/docs/superpowers/specs/2026-12-14-meeting-notes-on-trips-design.md
+new file mode 100644
+index 0000000..2e7207c
+--- /dev/null
++++ b/docs/superpowers/specs/2026-12-14-meeting-notes-on-trips-design.md
+@@ -0,0 +1,60 @@
++# Meeting notes on a trip, outside company visits — design
++
++Status: decided by Daniel on 2026-12-14, in chat, during RIC-DEC26:
++
++- "Set up also for me to be able to take random meeting notes, like now, in the car with the clients, or in a dinner or coffee shop. Meetings between meetings, discuss strategies."
++- Who reads them: **chosen per note**. Each note says "Wolthers only" (the default) or "Everyone on the trip".
++- Where they start: **on the trip page**. A meeting note belongs to the trip and a day, and shows in that day's card.
++- Company: **optional**. A meeting note can name a client or supplier, or none (a strategy talk between ourselves).
++
++Everything else is Claude's call. This builds on the [note page](2026-12-13-notes-page-design.md) and the [live transcript](2026-12-14-live-transcript-design.md): a meeting note is written on the same screen, with the same recording, live transcript, photos, sections and types. Visit notes don't change.
++
++## What it does
++
++- Each day card on the trip page gets a **Meetings** part under the day's plan. For staff it has a **Meeting note** button, on today and the days before, and on any day that already has one. A meeting has happened, or is happening, so future days don't offer it.
++- During the trip, staff always get today's card, even on a day with nothing planned, so there is somewhere to write. A client sees a Meetings part only on a day with a note they may read.
++- If the meeting notes can't be read, the day cards have no Meetings part; the visit notes still show.
++- The writer for a meeting note has, above the text:
++  - **What was it?**: an optional title, such as "Dinner with the buyers" or "Car to Varginha".
++  - **With**: an optional company, found by name as on the planner.
++- Where a visit note has "Share with host", a meeting note has **Who can read**: Wolthers only, or Everyone on the trip.
++- The list shows each meeting note's title (or "Meeting"), its company, who wrote it and when, and "Wolthers only" when it is.
++- Everything else is as for a visit note: the note is kept on the phone at once and sent when there is signal, recordings go up when they can, and the live transcript runs while recording.
++
++## Who can do what
++
++- **Write:** staff only. Daniel asked for this for himself; clients keep writing on visits (Claude's call).
++- **Read:**
++  - Staff read every meeting note.
++  - A signed-in client on the trip reads the meeting notes set to "Everyone on the trip", and no others.
++  - Link-only visitors read none, and don't see that any exist.
++  - The visit notes' host rule doesn't apply: a company named on a meeting note is who the meeting was with, not a host to hide it from.
++- **Edit and delete:** as for visit notes. The author edits; staff can delete any note.
++- After the trip is deleted, a meeting note keeps its day, title and company, and only staff can reach it, as for visit notes.
++
++## Non-goals
++
++- Not in the itinerary. A meeting note is not a plan item: the itinerary is public to anyone with the link, and a "Wolthers only" note's title must not show there.
++- No meeting notes outside a trip (a "My notes" page). Daniel chose the trip page.
++- No meeting notes on the staff calendar view. They live on the trip page, where the days are.
++- No moving a meeting note to another day.
++
++## Data
++
++`company_visit_notes` takes meeting notes too (SQL: `supabase/migrations/20261214_meeting_notes.sql`, which Daniel pastes before the code ships):
++
++- `kind` text, `visit` (default) or `meeting`.
++- `audience` text, `trip` (default) or `staff`. A visit note is `trip`. A meeting note is `staff` unless set to "Everyone on the trip".
++- `company_id` may be null, for meeting notes only (a check keeps every visit note's company).
++- A meeting note has no `plan_item_id`. Its `trip_id` and `visit_day` say where it shows; `visit_title` holds its title (empty for none).
++- An index on (`trip_id`, `visit_day`) for meeting notes.
++
++## How it is built
++
++- A note is written "at" an anchor, a string the phone keeps its copies, recordings and drafts under: a visit's plan item id, or `meeting:<trip id>:<day>` for a day's meeting notes. The server works out each anchor (`lib/notes/place.ts`): who may write there, and whether a note belongs to it. Everything on the phone (the note kept on the device, recordings waiting for signal, the live transcript) works unchanged.
++- The note's share flag carries "Who can read" for a meeting note: on means Everyone on the trip. The server stores it as `audience`, and never as "Share with host".
++- The title and company are kept on the device with the note and sent with it, so they survive no signal too.
++
++## Shipping
++
++The SQL goes in first. The new code reads `kind` and `audience` for every note, visit notes too, so without the columns the trip page shows no notes at all (the itinerary itself still loads).
+diff --git a/src/app/api/visit-notes/live/route.test.ts b/src/app/api/visit-notes/live/route.test.ts
+index 8d137b2..6a7fd36 100644
+--- a/src/app/api/visit-notes/live/route.test.ts
++++ b/src/app/api/visit-notes/live/route.test.ts
+@@ -104,4 +104,18 @@ describe("POST /api/visit-notes/live", () => {
+     await call(form({ sections: "{", before: "3", suggested: JSON.stringify({}) }));
+     expect(h.live.mock.calls[0][2]).toEqual({ sections: [], before: [], suggested: [] });
+   });
++
++  it("types up a slice of a meeting note for staff; a client is refused, even on the trip, and a gone trip is 404", async () => {
++    const TRIP = "5b0c7e1e-2a7c-4c1e-9f1a-1c2d3e4f5a6b";
++    h.admin = fakeAdmin({ trips: [{ id: TRIP }] }).client;
++    const anchor = `meeting:${TRIP}:2027-07-07`;
++    expect((await call(form({ itemId: anchor }))).status).toBe(200);
++    expect((await call(form({ itemId: `meeting:${"6b0c7e1e-2a7c-4c1e-9f1a-1c2d3e4f5a6b"}:2027-07-07` }))).status).toBe(404);
++    h.viewer = { kind: "client", userId: "x", email: "ola@buyer.com" };
++    h.access = { tripIds: [TRIP], companyIds: [], name: "Ola" };
++    expect((await call(form({ itemId: anchor }))).status).toBe(403);
++    h.access = { tripIds: ["t9"], companyIds: [], name: "Ola" };
++    expect((await call(form({ itemId: anchor }))).status).toBe(404);
++  });
+ });
++
+diff --git a/src/app/api/visit-notes/live/route.ts b/src/app/api/visit-notes/live/route.ts
+index 9340f0c..04db378 100644
+--- a/src/app/api/visit-notes/live/route.ts
++++ b/src/app/api/visit-notes/live/route.ts
+@@ -1,15 +1,15 @@
+ import { NextResponse, type NextRequest } from "next/server";
+ import { getViewer } from "@/lib/auth/viewer";
+-import { createAdminClient } from "@/lib/supabase/admin";
+-import { canWriteOnTrip, readerFor } from "@/lib/notes/access";
++import { readerFor } from "@/lib/notes/access";
+ import { baseAudioType } from "@/lib/notes/audio-format";
+ import { BEFORE_LINES, MAX_LIVE_BYTES, MAX_SECTION, SUGGESTED_POINTS, stringList } from "@/lib/notes/live";
+ import { transcribeLive } from "@/lib/notes/live-transcribe";
++import { canWriteAt, placeFor, type NotePlace } from "@/lib/notes/place";
+ 
+ export const maxDuration = 60;
+ 
+ // Types up one live slice of a recording (15 seconds), with English, and picks out what is worth noting under the
+-// note's sections. For anyone who may write a note on the visit. Nothing is stored: the slice is the browser's, and
++// note's sections. For anyone who may write a note at the anchor (a visit, or a trip's day of meeting notes). Nothing is stored: the slice is the browser's, and
+ // the recording's parts are typed up properly after they upload.
+ export async function POST(request: NextRequest) {
+   try {
+@@ -29,19 +29,17 @@ export async function POST(request: NextRequest) {
+     if (audio.size > MAX_LIVE_BYTES) return NextResponse.json({ error: "Too long to type up live" }, { status: 413 });
+     if (!baseAudioType(audio.type)) return NextResponse.json({ error: "Not a recording this can read" }, { status: 415 });
+ 
+-    const { data: item, error } = await createAdminClient()
+-      .from("trip_plan_items")
+-      .select("id, trip_id, kind, company_id")
+-      .eq("id", itemId)
+-      .maybeSingle();
+-    if (error) throw new Error(`Item read failed: ${error.message}`);
+-    // As GET /api/visit-notes: a client asking about a trip they can't see learns nothing.
+-    if (!item || (reader.kind === "client" && !reader.tripIds.includes(item.trip_id))) {
+-      return NextResponse.json({ error: "Visit not found" }, { status: 404 });
+-    }
+-    if (!(item.kind === "visit" && item.company_id && canWriteOnTrip(reader, item.trip_id))) {
+-      return NextResponse.json({ error: "Not allowed" }, { status: 403 });
++    let place: NotePlace;
++    try {
++      place = await placeFor(itemId);
++    } catch (e) {
++      if (e instanceof Error && e.message === "ITEM_NOT_FOUND") return NextResponse.json({ error: "Visit not found" }, { status: 404 });
++      if (e instanceof Error && e.message === "NOT_A_COMPANY_VISIT") return NextResponse.json({ error: "Not allowed" }, { status: 403 });
++      throw e;
+     }
++    // As GET /api/visit-notes: a client asking about a trip they can't see learns nothing.
++    if (reader.kind === "client" && !reader.tripIds.includes(place.tripId)) return NextResponse.json({ error: "Visit not found" }, { status: 404 });
++    if (!canWriteAt(reader, place)) return NextResponse.json({ error: "Not allowed" }, { status: 403 });
+ 
+     const result = await transcribeLive(new Uint8Array(await audio.arrayBuffer()), audio.type, {
+       sections: stringList(form.get("sections"), 30, MAX_SECTION),
+diff --git a/src/app/api/visit-notes/route.test.ts b/src/app/api/visit-notes/route.test.ts
+index e0b3f6a..1319dfe 100644
+--- a/src/app/api/visit-notes/route.test.ts
++++ b/src/app/api/visit-notes/route.test.ts
+@@ -168,4 +168,33 @@ describe("GET /api/visit-notes", () => {
+     seed({ "company_visit_notes:select": "boom" });
+     expect((await call()).status).toBe(500);
+   });
++
++  it("lists a day's meeting notes: staff get all and may write; a client on the trip gets those open to it, and may not", async () => {
++    const TRIP = "5b0c7e1e-2a7c-4c1e-9f1a-1c2d3e4f5a6b";
++    const meeting = (id: string, extra: Record<string, unknown>) =>
++      note(id, { kind: "meeting", trip_id: TRIP, plan_item_id: null, company_id: null, visit_day: "2027-07-07", visit_title: "", author_profile_id: "u1", ...extra });
++    fake = fakeAdmin({
++      trips: [{ id: TRIP }],
++      company_visit_notes: [meeting("m1", { audience: "staff" }), meeting("m2", { audience: "trip" }), meeting("m3", { audience: "trip", visit_day: "2027-07-08" })],
++      company_visit_note_photos: [],
++      company_visit_note_recordings: [],
++    });
++    h.admin = fake.client;
++    const anchor = encodeURIComponent(`meeting:${TRIP}:2027-07-07`);
++    let res = await call(anchor);
++    expect(res.status).toBe(200);
++    let body = await res.json();
++    expect(body.notes.map((n: { id: string }) => n.id).sort()).toEqual(["m1", "m2"]);
++    expect(body.canWrite).toBe(true);
++    h.viewer = { kind: "client", userId: "x", email: "ola@buyer.com" };
++    h.access = { tripIds: [TRIP], companyIds: [], name: "Ola" };
++    res = await call(anchor);
++    body = await res.json();
++    expect(body.notes.map((n: { id: string }) => n.id)).toEqual(["m2"]);
++    expect(body.canWrite).toBe(false);
++    // A client on another trip learns nothing, not even that the trip has meeting notes.
++    h.access = { tripIds: ["t1"], companyIds: [], name: "Ola" };
++    expect((await call(anchor)).status).toBe(404);
++  });
+ });
++
+diff --git a/src/app/api/visit-notes/route.ts b/src/app/api/visit-notes/route.ts
+index 888303f..915296e 100644
+--- a/src/app/api/visit-notes/route.ts
++++ b/src/app/api/visit-notes/route.ts
+@@ -1,12 +1,13 @@
+ import { NextResponse, type NextRequest } from "next/server";
+ import { getViewer } from "@/lib/auth/viewer";
+ import { createAdminClient } from "@/lib/supabase/admin";
+-import { canWriteOnTrip, readerFor } from "@/lib/notes/access";
++import { readerFor } from "@/lib/notes/access";
+ import { draftOwnerOf } from "@/lib/notes/draft-owner";
+-import { notesForItems } from "@/lib/notes/load";
++import { meetingNotesFor, notesForItems } from "@/lib/notes/load";
++import { canWriteAt, placeFor, type NotePlace } from "@/lib/notes/place";
+ 
+-// The notes on one visit that the viewer may read, whether they may add one, and whose drafts the composer keeps
+-// on this device (an opaque id: the calendar's popover gets it here).
++// The notes at one anchor (a visit, or a trip's day of meeting notes) that the viewer may read, whether they may add
++// one, and whose drafts the composer keeps on this device (an opaque id: the calendar's popover gets it here).
+ // VisitNotes reloads from here after every change, on the calendar and on the trip page.
+ export async function GET(request: NextRequest) {
+   try {
+@@ -16,22 +17,38 @@ export async function GET(request: NextRequest) {
+     const itemId = request.nextUrl.searchParams.get("itemId");
+     if (!itemId) return NextResponse.json({ error: "Which visit?" }, { status: 400 });
+ 
+-    const { data: item, error } = await createAdminClient()
+-      .from("trip_plan_items")
+-      .select("id, trip_id, kind, company_id")
+-      .eq("id", itemId)
+-      .maybeSingle();
+-    if (error) throw new Error(`Item read failed: ${error.message}`);
++    // A visit that isn't a company visit still answers, with no notes and no writing (as before anchors).
++    let place: NotePlace | null;
++    try {
++      place = await placeFor(itemId);
++    } catch (e) {
++      if (!(e instanceof Error) || (e.message !== "ITEM_NOT_FOUND" && e.message !== "NOT_A_COMPANY_VISIT")) throw e;
++      if (e.message === "ITEM_NOT_FOUND") return NextResponse.json({ error: "Visit not found" }, { status: 404 });
++      place = null;
++    }
+     // A client asking about a trip they can't see learns nothing, not even that the visit exists.
+-    if (!item || (reader.kind === "client" && !reader.tripIds.includes(item.trip_id))) {
++    const tripId = place?.tripId ?? (await tripOfItem(itemId));
++    if (tripId === null || (reader.kind === "client" && !reader.tripIds.includes(tripId))) {
+       return NextResponse.json({ error: "Visit not found" }, { status: 404 });
+     }
+ 
+-    const notes = (await notesForItems([itemId], reader))[itemId] ?? [];
+-    const canWrite = item.kind === "visit" && !!item.company_id && canWriteOnTrip(reader, item.trip_id);
++    // Notes written while the item was a company visit still show.
++    const notes = !place
++      ? ((await notesForItems([itemId], reader))[itemId] ?? [])
++      : place.kind === "visit"
++        ? ((await notesForItems([place.itemId], reader))[place.itemId] ?? [])
++        : ((await meetingNotesFor(place.tripId, reader, place.day))[itemId] ?? []);
++    const canWrite = place !== null && canWriteAt(reader, place);
+     return NextResponse.json({ notes, canWrite, draftOwner: draftOwnerOf(reader) });
+   } catch (e) {
+     console.error("Visit notes failed", e);
+     return NextResponse.json({ error: "Could not load notes" }, { status: 500 });
+   }
+ }
++
++/** The trip of a plan item that isn't a company visit, or null. */
++async function tripOfItem(itemId: string): Promise<string | null> {
++  const { data, error } = await createAdminClient().from("trip_plan_items").select("trip_id").eq("id", itemId).maybeSingle();
++  if (error) throw new Error(`Item read failed: ${error.message}`);
++  return data?.trip_id ?? null;
++}
+diff --git a/src/app/dev/notes/page.tsx b/src/app/dev/notes/page.tsx
+index fc843cc..7bec025 100644
+--- a/src/app/dev/notes/page.tsx
++++ b/src/app/dev/notes/page.tsx
+@@ -48,6 +48,8 @@ const SAMPLE_TEXT =
+ const SAMPLE: VisitNote[] = [
+   {
+     id: "5b0c3f0e-9c1a-4d3e-8f7a-2a1b3c4d5e6f",
++    kind: "visit",
++    meeting: null,
+     planItemId: "dev-item",
+     companyId: "co-cooxupe",
+     content: sampleDoc(),
+@@ -92,6 +94,37 @@ const SAMPLE: VisitNote[] = [
+ // The same note for the trip page's section: its own id, and no recordings.
+ const TRIP_SAMPLE: VisitNote[] = SAMPLE.map((n) => ({ ...n, id: "6c1d4a1f-ad2b-4e4f-9a8b-3b2c4d5e6f70", planItemId: "dev-item-trip", recordings: [] }));
+ 
++// A day's meeting notes on the trip page: one everyone on the trip reads, with a company, and one Wolthers only.
++const MEETING_ANCHOR = "meeting:0d9c8b7a-6f5e-4d3c-9b2a-1f0e9d8c7b6a:2026-07-06";
++const MEETINGS: VisitNote[] = [
++  {
++    ...TRIP_SAMPLE[0],
++    id: "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
++    kind: "meeting",
++    planItemId: null,
++    companyId: "co-nordic",
++    meeting: { title: "Dinner with the buyers", companyId: "co-nordic", companyName: "Nordic Roasters" },
++    content: { type: "doc", content: [para(text("They want the 17/18 screen held for the spring lots."))] },
++    text: "They want the 17/18 screen held for the spring lots.",
++    shareWithHost: true,
++    createdAt: "2026-07-06T23:10:00.000Z",
++    updatedAt: "2026-07-06T23:10:00.000Z",
++  },
++  {
++    ...TRIP_SAMPLE[0],
++    id: "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e",
++    kind: "meeting",
++    planItemId: null,
++    companyId: null,
++    meeting: { title: "Car to Varginha", companyId: null, companyName: null },
++    content: { type: "doc", content: [para(text("Price strategy for Thursday: start at 1,480, hold above 1,450."))] },
++    text: "Price strategy for Thursday: start at 1,480, hold above 1,450.",
++    shareWithHost: false,
++    createdAt: "2026-07-06T20:30:00.000Z",
++    updatedAt: "2026-07-06T20:30:00.000Z",
++  },
++];
++
+ // Development only: one visit's Notes section with sample data, to look at the note screen and Record without
+ // signing in or a database. Saving and uploading fail here (no session); recordings then wait on this browser.
+ export default function DevNotesPage() {
+@@ -129,6 +162,20 @@ export default function DevNotesPage() {
+           visit={{ title: "Cooxupé", when: "Tue 6 Jul · 14:00–16:30" }}
+         />
+       </div>
++      {/* A day's meeting notes, as at the foot of a day card on the trip page. */}
++      <div className="mx-auto mt-6 max-w-md rounded-xl border border-it-line bg-it-card p-4 text-it-ink">
++        <VisitNotes
++          itemId={MEETING_ANCHOR}
++          tripKey="JOH-JUL27"
++          initial={MEETINGS}
++          canWrite
++          surface="trip"
++          timeZone="America/Sao_Paulo"
++          draftOwner="dev-owner"
++          headingLevel={4}
++          visit={{ title: "Meeting", when: "Tuesday, July 6" }}
++        />
++      </div>
+     </main>
+   );
+ }
+diff --git a/src/app/dev/trip/page.tsx b/src/app/dev/trip/page.tsx
+index f5d67c4..661d9f5 100644
+--- a/src/app/dev/trip/page.tsx
++++ b/src/app/dev/trip/page.tsx
+@@ -17,6 +17,9 @@ const SAMPLE_COMMENTS: TripComment[] = [
+   { name: "Daniel Wolthers", body: "Glad you liked it. We will confirm Carpec by Friday.", rating: null, createdAt: "2026-12-03T16:05:00.000Z", isStaff: true },
+ ];
+ 
++// A made-up trip id, for the day cards' meeting notes (kept on this browser under it; saving fails here).
++const DEV_TRIP_ID = "0d9c8b7a-6f5e-4d3c-9b2a-1f0e9d8c7b6a";
++
+ // Development only: the trip page with sample data, so it can be checked without signing in or a trip.
+ // By default the trip is moved so its second day is today; `?when=planned` keeps the July 2027 dates;
+ // `?audience=visitor` shows a guest's version. Posting a comment calls the server and will fail here;
+@@ -35,7 +38,15 @@ export default async function DevTripPage({ searchParams }: Props) {
+         ? { name: "Thomas Johansson", audience: "client" as const, email: "thomas@johjoh.com" }
+         : { name: "Daniel Wolthers", audience: "staff" as const };
+   return (
+-    <ItineraryPage trip={trip} isStaff={isStaff} account={account} theme={theme} weather={sampleWeather(trip)}>
++    <ItineraryPage
++      trip={trip}
++      isStaff={isStaff}
++      account={account}
++      theme={theme}
++      weather={sampleWeather(trip)}
++      // Staff see the Notes and Meetings parts, empty, to look at; guests and clients see the page as before.
++      {...(isStaff ? { notes: {}, noteWriter: true, draftOwner: "dev-owner", meetings: { tripId: DEV_TRIP_ID, notes: {}, writer: true } } : {})}
++    >
+       <CommentsSection tripKey={trip.key} comments={SAMPLE_COMMENTS} staffName={isStaff ? "Daniel Wolthers" : null} />
+     </ItineraryPage>
+   );
+diff --git a/src/app/trips/[key]/note-actions.test.ts b/src/app/trips/[key]/note-actions.test.ts
+index 3e580c6..e7173a0 100644
+--- a/src/app/trips/[key]/note-actions.test.ts
++++ b/src/app/trips/[key]/note-actions.test.ts
+@@ -763,3 +763,83 @@ describe("notes with an id chosen on the phone", () => {
+     expect(fake.tables.company_visit_notes).toHaveLength(2);
+   });
+ });
++
++// Meeting notes on a trip's day (meeting-notes-on-trips design): staff only, Wolthers only unless shared with the trip.
++describe("meeting notes", () => {
++  const TRIP = "5b0c7e1e-2a7c-4c1e-9f1a-1c2d3e4f5a6b";
++  const NOTE = "8f3e2d1c-0b9a-4c8d-9e7f-6a5b4c3d2e1f";
++  const CO = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
++  const DAY = "2027-07-07";
++  const anchor = `meeting:${TRIP}:${DAY}`;
++  const meetingRow = (o: Record<string, unknown> = {}) => ({
++    id: NOTE, kind: "meeting", audience: "staff", company_id: null, trip_id: TRIP, plan_item_id: null, visit_day: DAY, visit_title: "",
++    content: doc("old"), body_text: "old", template: null, share_with_host: false, author_profile_id: "u1", author_email: null,
++    author_name: "Daniel", created_at: "a", updated_at: "a", ...o,
++  });
++  function seedMeetings(notes: Record<string, unknown>[] = []) {
++    const fake = fakeAdmin({
++      trips: [{ id: TRIP, access_code: "RIC-DEC26" }],
++      companies: [{ id: CO, name: "Nestlé Brasil Ltda", fantasy_name: "Nestlé" }],
++      trip_plan_items: [],
++      company_visit_notes: notes,
++      company_visit_note_photos: [],
++      company_visit_note_recordings: [],
++    });
++    h.admin = fake.client;
++    return fake;
++  }
++
++  it("staff save a new one: on the trip's day, no visit, Wolthers only, with its title and company", async () => {
++    const fake = seedMeetings();
++    const r = await saveVisitNoteAction(anchor, { newId: NOTE, content: doc("Pricing strategy"), shareWithHost: false, meeting: { title: "  Car to   Varginha ", companyId: CO } });
++    expect(r).toEqual({ ok: true, value: { noteId: NOTE, updatedAt: expect.stringMatching(ISO) } });
++    expect(fake.tables.company_visit_notes.at(-1)).toMatchObject({
++      id: NOTE, kind: "meeting", audience: "staff", trip_id: TRIP, plan_item_id: null, visit_day: DAY, visit_title: "Car to Varginha",
++      company_id: CO, share_with_host: false, body_text: "Pricing strategy", author_profile_id: "u1", author_name: "Daniel",
++    });
++  });
++
++  it("shared with the trip is audience trip, never share with host; no company and no title are fine", async () => {
++    const fake = seedMeetings();
++    expect((await saveVisitNoteAction(anchor, { newId: NOTE, content: doc("Dinner"), shareWithHost: true, meeting: { title: "", companyId: null } })).ok).toBe(true);
++    expect(fake.tables.company_visit_notes.at(-1)).toMatchObject({ audience: "trip", share_with_host: false, company_id: null, visit_title: "" });
++  });
++
++  it("an update sets who reads it, the title and the company, and nothing of a visit", async () => {
++    const fake = seedMeetings([meetingRow()]);
++    const r = await saveVisitNoteAction(anchor, { noteId: NOTE, content: doc("new"), shareWithHost: true, meeting: { title: "Dinner", companyId: CO } });
++    expect(r.ok).toBe(true);
++    const update = writes(fake.calls).find((c) => c.op === "update")!;
++    expect(Object.keys(update.payload as object).sort()).toEqual(["audience", "body_text", "company_id", "content", "updated_at", "visit_title"]);
++    expect(update.payload).toMatchObject({ audience: "trip", visit_title: "Dinner", company_id: CO });
++  });
++
++  it("a company sys doesn't have is dropped, and the note is still saved", async () => {
++    const fake = seedMeetings();
++    const r = await saveVisitNoteAction(anchor, { newId: NOTE, content: doc("x"), shareWithHost: false, meeting: { title: "x", companyId: "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f" } });
++    expect(r.ok).toBe(true);
++    expect(fake.tables.company_visit_notes.at(-1)).toMatchObject({ company_id: null });
++  });
++
++  it("clients can't write one, even on their own trip", async () => {
++    const fake = seedMeetings();
++    h.viewer = client;
++    h.access = { tripIds: [TRIP], companyIds: [], name: "Ann Client" };
++    expect(await saveVisitNoteAction(anchor, { newId: NOTE, content: doc("x"), shareWithHost: false })).toEqual({ ok: false, error: MESSAGES.SIGN_IN_FOR_NOTES });
++    expect(writes(fake.calls)).toEqual([]);
++  });
++
++  it("a note of another day, or a visit note, is not this day's meeting note", async () => {
++    seedMeetings([meetingRow({ visit_day: "2027-07-08" })]);
++    expect(await saveVisitNoteAction(anchor, { noteId: NOTE, content: doc("x"), shareWithHost: false })).toEqual({ ok: false, error: MESSAGES.NOTE_NOT_FOUND });
++    seedMeetings([meetingRow({ kind: "visit", plan_item_id: "i1" })]);
++    expect(await saveVisitNoteAction(anchor, { noteId: NOTE, content: doc("x"), shareWithHost: false })).toEqual({ ok: false, error: MESSAGES.NOTE_NOT_FOUND });
++  });
++
++  it("a trip that's gone, a bad day or a bad anchor is ITEM_NOT_FOUND", async () => {
++    seedMeetings();
++    for (const a of [`meeting:${CO}:${DAY}`, `meeting:${TRIP}:2027-02-30`, `meeting:nope:${DAY}`]) {
++      expect(await saveVisitNoteAction(a, { newId: NOTE, content: doc("x"), shareWithHost: false })).toEqual({ ok: false, error: MESSAGES.ITEM_NOT_FOUND });
++    }
++  });
++});
+diff --git a/src/app/trips/[key]/note-actions.ts b/src/app/trips/[key]/note-actions.ts
+index 3dbf4d9..69d1696 100644
+--- a/src/app/trips/[key]/note-actions.ts
++++ b/src/app/trips/[key]/note-actions.ts
+@@ -2,11 +2,12 @@
+ 
+ import { getViewer } from "@/lib/auth/viewer";
+ import { createAdminClient } from "@/lib/supabase/admin";
+-import { canDeleteNote, canEditNote, canWriteOnTrip, readerFor } from "@/lib/notes/access";
++import { canDeleteNote, canEditNote, readerFor } from "@/lib/notes/access";
+ import { cleanDoc, docText, EMPTY_DOC } from "@/lib/notes/doc";
+ import { templateById } from "@/lib/notes/templates";
+ import { UUID_RE } from "@/lib/notes/ids";
+-import { insertNoteRow, noteHasMedia } from "@/lib/notes/note-rows";
++import { noteHasMedia } from "@/lib/notes/note-rows";
++import { canWriteAt, insertNoteAt, isAt, knownCompany, meetingFields, placeFor, PLACE_COLUMNS } from "@/lib/notes/place";
+ import { removeAudioObjects } from "@/lib/notes/recordings";
+ import { PHOTO_BUCKET, removePhotoObjects, thumbPathOf } from "@/lib/notes/photos";
+ import { companyDisplayName } from "@/lib/companies/display";
+@@ -24,10 +25,16 @@ async function requireReader() {
+   return reader;
+ }
+ 
++/**
++ * Saves a note at its anchor (lib/notes/anchor.ts): a visit's plan item id, or a trip's day of meeting notes. For a
++ * meeting note, shareWithHost is who reads it (on: everyone on the trip; off: Wolthers only), and `meeting` its title
++ * and company.
++ */
+ export async function saveVisitNoteAction(
+-  itemId: string,
++  anchor: string,
+   input: {
+     noteId?: string; newId?: string; content: unknown; shareWithHost: boolean;
++    meeting?: { title: string; companyId: string | null } | null;
+     template?: string | null; expectPhotos?: boolean;
+     /** The note's updated_at this device last loaded or was given; omitted = don't check. */
+     baseUpdatedAt?: string | null;
+@@ -39,15 +46,11 @@ export async function saveVisitNoteAction(
+     const reader = await requireReader();
+     const admin = createAdminClient();
+ 
+-    const { data: item, error: itemError } = await admin
+-      .from("trip_plan_items")
+-      .select("id, trip_id, kind, company_id, day, title")
+-      .eq("id", itemId)
+-      .maybeSingle();
+-    if (itemError) throw new Error(`Item read failed: ${itemError.message}`);
+-    if (!item) throw new Error("ITEM_NOT_FOUND");
+-    if (item.kind !== "visit" || !item.company_id) throw new Error("NOT_A_COMPANY_VISIT");
+-    if (!canWriteOnTrip(reader, item.trip_id)) throw new Error("SIGN_IN_FOR_NOTES");
++    const place = await placeFor(anchor);
++    if (!canWriteAt(reader, place)) throw new Error("SIGN_IN_FOR_NOTES");
++    // A meeting note's title and company, checked once: a company sys no longer has is dropped, never the note.
++    const meeting = place.kind === "meeting" ? meetingFields(input.meeting) : null;
++    if (meeting) meeting.companyId = await knownCompany(meeting.companyId);
+ 
+     const doc = cleanDoc(input.content) ?? EMPTY_DOC;
+     const text = docText(doc);
+@@ -61,12 +64,12 @@ export async function saveVisitNoteAction(
+     if (targetId) {
+       const { data: note, error } = await admin
+         .from("company_visit_notes")
+-        .select("id, trip_id, plan_item_id, author_profile_id, author_email, template, updated_at")
++        .select(`${PLACE_COLUMNS}, template, updated_at`)
+         .eq("id", targetId)
+         .maybeSingle();
+       if (error) throw new Error(`Note read failed: ${error.message}`);
+       if (note || input.noteId) {
+-        if (!note || note.plan_item_id !== itemId) throw new Error("NOTE_NOT_FOUND");
++        if (!note || !isAt(note, place)) throw new Error("NOTE_NOT_FOUND");
+         if (!canEditNote(reader, note)) throw new Error("NOT_NOTE_AUTHOR");
+         // As for a new note: no text is fine with a photo on its way, or a photo or recording already on it.
+         if (text.trim() === "" && !input.expectPhotos && !(await noteHasMedia(note.id))) throw new Error("EMPTY_NOTE");
+@@ -79,9 +82,13 @@ export async function saveVisitNoteAction(
+         // A valid template given replaces the note's: the writer may switch it later. An unknown one leaves it as it was.
+         const template = typeof input.template === "string" && templateById(input.template) ? { template: input.template } : {};
+         const updatedAt = new Date().toISOString();
++        // A meeting note's flag is who reads it; its share_with_host stays false.
++        const who = meeting
++          ? { audience: share ? "trip" : "staff", visit_title: meeting.title, company_id: meeting.companyId }
++          : { share_with_host: share };
+         const { error: updateError } = await admin
+           .from("company_visit_notes")
+-          .update({ content: doc, body_text: text, share_with_host: share, updated_at: updatedAt, ...template })
++          .update({ content: doc, body_text: text, updated_at: updatedAt, ...who, ...template })
+           .eq("id", note.id);
+         if (updateError) throw new Error(`Note update failed: ${updateError.message}`);
+         return { noteId: note.id, updatedAt };
+@@ -89,12 +96,13 @@ export async function saveVisitNoteAction(
+     }
+ 
+     if (text.trim() === "" && !input.expectPhotos) throw new Error("EMPTY_NOTE");
+-    const created = await insertNoteRow({ ...item, company_id: item.company_id }, reader, {
++    const created = await insertNoteAt(place, reader, {
+       id: input.newId,
+       content: doc,
+       text,
+       template: typeof input.template === "string" && templateById(input.template) ? input.template : null,
+       share,
++      ...(meeting ? { meeting } : {}),
+     });
+     return { noteId: created.id, updatedAt: created.updatedAt };
+   });
+diff --git a/src/app/trips/[key]/page.test.tsx b/src/app/trips/[key]/page.test.tsx
+index 6f17a28..8180e9e 100644
+--- a/src/app/trips/[key]/page.test.tsx
++++ b/src/app/trips/[key]/page.test.tsx
+@@ -23,7 +23,7 @@ vi.mock("@/lib/trips/keys", () => ({ decodeKeyParam: (k: string) => k, resolveTr
+ vi.mock("@/lib/trips/load", () => ({ loadTripView: vi.fn() }));
+ vi.mock("@/lib/trips/comments", () => ({ listComments: vi.fn(async () => []) }));
+ vi.mock("@/lib/weather/trip-weather", () => ({ tripWeather: vi.fn(async () => ({})) }));
+-vi.mock("@/lib/notes/load", () => ({ notesForItems: vi.fn() }));
++vi.mock("@/lib/notes/load", () => ({ notesForItems: vi.fn(), meetingNotesFor: vi.fn() }));
+ vi.mock("@/components/itinerary/RouteMap", () => ({ default: () => null }));
+ vi.mock("@/components/itinerary/CommentsSection", () => ({ default: () => null }));
+ vi.mock("@/app/trips/[key]/note-actions", () => ({
+@@ -38,7 +38,7 @@ vi.mock("@/lib/notes/upload", () => ({ uploadNotePhoto: vi.fn() }));
+ 
+ import { getViewer } from "@/lib/auth/viewer";
+ import { clientAccess } from "@/lib/auth/client-access";
+-import { notesForItems } from "@/lib/notes/load";
++import { meetingNotesFor, notesForItems } from "@/lib/notes/load";
+ import { storedNotes } from "@/lib/notes/note-store";
+ import { resolveTripKey } from "@/lib/trips/keys";
+ import { loadTripView } from "@/lib/trips/load";
+@@ -47,6 +47,7 @@ import TripItineraryPage from "./page";
+ const viewer = vi.mocked(getViewer);
+ const access = vi.mocked(clientAccess);
+ const notesFor = vi.mocked(notesForItems);
++const meetingsFor = vi.mocked(meetingNotesFor);
+ 
+ const client: Viewer = { kind: "client", userId: "u2", email: "thomas@johjoh.com" };
+ const staff: Viewer = { kind: "staff", profileId: "u1", name: "Daniel Wolthers", email: "daniel@wolthers.com" };
+@@ -61,6 +62,8 @@ const SECRET = "Bought 300 bags at 1,450";
+ const PHOTO_URL = "https://project.supabase.co/storage/v1/object/sign/visit-note-photos/n1/p1.jpg?token=t";
+ const note: VisitNote = {
+   id: "n1",
++  kind: "visit",
++  meeting: null,
+   planItemId: coox.id,
+   companyId: "c-coox",
+   content: { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: SECRET }] }] },
+@@ -78,8 +81,24 @@ const note: VisitNote = {
+   cropEstimate: null,
+ };
+ 
++const PLAN = "Push them on the 17/18 screen";
++const meetingNote: VisitNote = {
++  ...note,
++  id: "m1",
++  kind: "meeting",
++  planItemId: null,
++  companyId: null,
++  meeting: { title: "Dinner with the buyers", companyId: null, companyName: null },
++  content: { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: PLAN }] }] },
++  text: PLAN,
++  shareWithHost: true,
++  photos: [],
++};
++const MEETING_DAY = "meeting:t1:2027-07-07";
++
+ const open = async () => render(await TripItineraryPage({ params: Promise.resolve({ key: "JOH-JUL27" }) }));
+ const sections = () => screen.queryAllByRole("region", { name: "Notes" });
++const meetingParts = () => screen.queryAllByRole("region", { name: "Meetings" });
+ 
+ beforeEach(() => {
+   globalThis.indexedDB = new IDBFactory();
+@@ -87,6 +106,7 @@ beforeEach(() => {
+   vi.mocked(resolveTripKey).mockResolvedValue({ tripId: "t1", canonicalKey: "JOH-JUL27", isAlias: false });
+   vi.mocked(loadTripView).mockResolvedValue(trip);
+   notesFor.mockResolvedValue({ [coox.id]: [note] });
++  meetingsFor.mockResolvedValue({});
+   vi.stubGlobal("fetch", vi.fn(async () => ({ ok: false, status: 500, json: async () => ({}) })));
+ });
+ 
+@@ -186,3 +206,81 @@ describe("the trip page's notes", () => {
+     expect(logged).toHaveBeenCalled();
+   });
+ });
++
++describe("the trip page's meeting notes", () => {
++  it("shows a day's meeting notes in that day's card, for staff", async () => {
++    viewer.mockResolvedValue(staff);
++    meetingsFor.mockResolvedValue({ [MEETING_DAY]: [meetingNote] });
++    const { container } = await open();
++    expect(meetingsFor).toHaveBeenCalledWith("t1", expect.objectContaining({ kind: "staff", profileId: "u1" }));
++    const [part] = meetingParts();
++    expect(part.closest("[data-day]")?.getAttribute("data-day")).toBe("2027-07-07");
++    expect(within(part).getByText("Dinner with the buyers")).toBeInTheDocument();
++    // Before the trip, staff may add one where there is one already.
++    expect(within(part).getByRole("button", { name: "Meeting note" })).toBeInTheDocument();
++    expect(container.querySelectorAll("[data-day]")).toHaveLength(2);
++  });
++
++  it("gives staff today's card during the trip, with nothing planned that day, to write a meeting note", async () => {
++    vi.useFakeTimers({ toFake: ["Date"] });
++    vi.setSystemTime(new Date("2027-07-08T15:00:00Z"));
++    try {
++      viewer.mockResolvedValue(staff);
++      const { container } = await open();
++      const today = container.querySelector('[data-day="2027-07-08"]') as HTMLElement;
++      expect(within(today).getByText("Today")).toBeInTheDocument();
++      expect(within(today).getByRole("button", { name: "Meeting note" })).toBeInTheDocument();
++      // The days before have one too; the day after doesn't.
++      expect(meetingParts()).toHaveLength(3);
++      expect(container.querySelector('[data-day="2027-07-09"]')).toBeNull();
++    } finally {
++      vi.useRealTimers();
++    }
++  });
++
++  it("shows a client on the trip the meeting notes they may read, with no button to write one", async () => {
++    viewer.mockResolvedValue(client);
++    access.mockResolvedValue({ tripIds: ["t1"], companyIds: ["c-joh"], name: "Thomas Johansson" });
++    meetingsFor.mockResolvedValue({ [MEETING_DAY]: [meetingNote] });
++    await open();
++    expect(meetingsFor.mock.calls[0][1]).toMatchObject({ kind: "client", tripIds: ["t1"] });
++    const [part] = meetingParts();
++    expect(within(part).getByText("Dinner with the buyers")).toBeInTheDocument();
++    expect(within(part).queryByRole("button", { name: /Meeting note/ })).toBeNull();
++  });
++
++  it("gives a client no Meetings part on a day with none they may read", async () => {
++    vi.useFakeTimers({ toFake: ["Date"] });
++    vi.setSystemTime(new Date("2027-07-08T15:00:00Z"));
++    try {
++      viewer.mockResolvedValue(client);
++      access.mockResolvedValue({ tripIds: ["t1"], companyIds: ["c-joh"], name: "Thomas Johansson" });
++      const { container } = await open();
++      expect(meetingParts()).toHaveLength(0);
++      expect(container.querySelector('[data-day="2027-07-08"]')).toBeNull();
++    } finally {
++      vi.useRealTimers();
++    }
++  });
++
++  it("reads none for a link-only visitor, or a client on another trip", async () => {
++    viewer.mockResolvedValue({ kind: "public" });
++    await open();
++    viewer.mockResolvedValue(client);
++    access.mockResolvedValue({ tripIds: ["t9"], companyIds: ["c-joh"], name: "Thomas Johansson" });
++    await open();
++    expect(meetingsFor).not.toHaveBeenCalled();
++    expect(meetingParts()).toHaveLength(0);
++    expect(document.body.innerHTML).not.toContain(PLAN);
++  });
++
++  it("keeps the visit notes when the meeting notes can't be read", async () => {
++    viewer.mockResolvedValue(staff);
++    meetingsFor.mockRejectedValue(new Error("Meeting notes read failed: column kind does not exist"));
++    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
++    await open();
++    expect(within(sections()[0]).getByText(SECRET)).toBeInTheDocument();
++    expect(meetingParts()).toHaveLength(0);
++    expect(logged).toHaveBeenCalledWith("Trip page: meeting notes did not load", expect.any(Error));
++  });
++});
+diff --git a/src/app/trips/[key]/page.tsx b/src/app/trips/[key]/page.tsx
+index 0e09fa1..11727a8 100644
+--- a/src/app/trips/[key]/page.tsx
++++ b/src/app/trips/[key]/page.tsx
+@@ -4,9 +4,9 @@ import { notFound, redirect } from "next/navigation";
+ import CommentsSection from "@/components/itinerary/CommentsSection";
+ import ItineraryPage from "@/components/itinerary/ItineraryPage";
+ import { getViewer } from "@/lib/auth/viewer";
+-import { canWriteOnTrip, readerFor, type NoteReader } from "@/lib/notes/access";
++import { canWriteMeetings, canWriteOnTrip, readerFor, type NoteReader } from "@/lib/notes/access";
+ import { draftOwnerOf } from "@/lib/notes/draft-owner";
+-import { notesForItems } from "@/lib/notes/load";
++import { meetingNotesFor, notesForItems } from "@/lib/notes/load";
+ import { parseTheme, THEME_COOKIE } from "@/lib/prefs";
+ import { listComments } from "@/lib/trips/comments";
+ import { decodeKeyParam, resolveTripKey } from "@/lib/trips/keys";
+@@ -32,6 +32,18 @@ async function visitNotes(reader: NoteReader | null, trip: TripView, tripId: str
+   }
+ }
+ 
++// The trip's meeting notes (in the car, over dinner, between visits), for the same readers. Loaded apart, so
++// a failure here keeps the visit notes: the day cards then have no Meetings part.
++async function meetingNotes(reader: NoteReader | null, tripId: string) {
++  if (!reader || !canWriteOnTrip(reader, tripId)) return undefined;
++  try {
++    return { tripId, notes: await meetingNotesFor(tripId, reader), writer: canWriteMeetings(reader) };
++  } catch (error) {
++    console.error("Trip page: meeting notes did not load", error);
++    return undefined;
++  }
++}
++
+ // The main view: anyone with the link sees it. Staff-only fields are
+ // stripped by loadTripView before anything reaches the page.
+ export default async function TripItineraryPage({ params }: Props) {
+@@ -47,7 +59,11 @@ export default async function TripItineraryPage({ params }: Props) {
+     return null;
+   });
+   const [trip, comments, noteReader] = await Promise.all([loadTripView(resolved.tripId, viewer), listComments(resolved.tripId), reader]);
+-  const [weather, notes] = await Promise.all([tripWeather(trip), visitNotes(noteReader, trip, resolved.tripId)]);
++  const [weather, notes, meetings] = await Promise.all([
++    tripWeather(trip),
++    visitNotes(noteReader, trip, resolved.tripId),
++    meetingNotes(noteReader, resolved.tripId),
++  ]);
+   const theme = parseTheme((await cookies()).get(THEME_COOKIE)?.value);
+   const account =
+     viewer.kind === "staff"
+@@ -65,6 +81,7 @@ export default async function TripItineraryPage({ params }: Props) {
+       notes={notes?.notes}
+       noteWriter={notes?.noteWriter}
+       draftOwner={notes?.draftOwner}
++      meetings={meetings}
+     >
+       <CommentsSection tripKey={trip.key} comments={comments} staffName={viewer.kind === "staff" ? viewer.name : null} />
+     </ItineraryPage>
+diff --git a/src/app/trips/[key]/recording-actions.test.ts b/src/app/trips/[key]/recording-actions.test.ts
+index 09858fa..7c06c74 100644
+--- a/src/app/trips/[key]/recording-actions.test.ts
++++ b/src/app/trips/[key]/recording-actions.test.ts
+@@ -260,3 +260,29 @@ describe("deleteRecordingTakeAction", () => {
+     expect(fake.storageCalls).toEqual([]);
+   });
+ });
++
++describe("recordingUploadAction: meeting notes", () => {
++  const TRIP = "5b0c7e1e-2a7c-4c1e-9f1a-1c2d3e4f5a6b";
++  const anchor = `meeting:${TRIP}:2027-07-07`;
++
++  it("a meeting recorded before its text arrives makes a Wolthers-only meeting note on the day", async () => {
++    const fake = seed({ trips: [{ id: TRIP }] });
++    const r = await send(anchor, NOTE, meta());
++    expect(r.ok).toBe(true);
++    const noteInsert = fake.calls.find((c) => c.table === "company_visit_notes" && c.op === "insert");
++    expect(noteInsert?.payload).toMatchObject({ id: NOTE, kind: "meeting", audience: "staff", trip_id: TRIP, plan_item_id: null, visit_day: "2027-07-07", company_id: null, share_with_host: false });
++  });
++
++  it("a visit's note is not this day's meeting note, and clients can't record one", async () => {
++    let fake = seed({ trips: [{ id: TRIP }] });
++    expect(await send(anchor, OTHER_NOTE, meta())).toEqual({ ok: false, error: "That note is no longer there. Reload the page." });
++    expect(writes(fake)).toEqual([]);
++    fake = seed({ trips: [{ id: TRIP }] });
++    h.viewer = { kind: "client", userId: "x", email: "ann@x.com" };
++    h.access = { tripIds: [TRIP], companyIds: [], name: "Ann" };
++    const r = await send(anchor, NOTE, meta(), ownerOf("client:ann@x.com"));
++    expect(r.ok).toBe(false);
++    expect(writes(fake)).toEqual([]);
++  });
++});
++
+diff --git a/src/app/trips/[key]/recording-actions.ts b/src/app/trips/[key]/recording-actions.ts
+index c8a4ad3..363e398 100644
+--- a/src/app/trips/[key]/recording-actions.ts
++++ b/src/app/trips/[key]/recording-actions.ts
+@@ -2,10 +2,10 @@
+ 
+ import { getViewer } from "@/lib/auth/viewer";
+ import { createAdminClient } from "@/lib/supabase/admin";
+-import { canEditNote, canWriteOnTrip, readerFor } from "@/lib/notes/access";
++import { canEditNote, readerFor } from "@/lib/notes/access";
+ import { EMPTY_DOC } from "@/lib/notes/doc";
+ import { draftOwnerOf } from "@/lib/notes/draft-owner";
+-import { insertNoteRow } from "@/lib/notes/note-rows";
++import { canWriteAt, insertNoteAt, isAt, placeFor, PLACE_COLUMNS } from "@/lib/notes/place";
+ import { UUID_RE } from "@/lib/notes/ids";
+ import { audioExtension, baseAudioType, MAX_AUDIO_BYTES, MAX_PARTS, PART_MS } from "@/lib/notes/audio-format";
+ import { AUDIO_BUCKET, removeAudioObjects } from "@/lib/notes/recordings";
+@@ -56,7 +56,8 @@ function validPart(noteId: string, meta: PartMeta) {
+  * person is signed in, so a tab left open after someone else signed in can't upload it as their note.
+  */
+ export async function recordingUploadAction(
+-  itemId: string,
++  /** The note's anchor (lib/notes/anchor.ts): a visit, or a trip's day of meeting notes. */
++  anchor: string,
+   noteId: string,
+   meta: PartMeta,
+   owner: string,
+@@ -67,24 +68,13 @@ export async function recordingUploadAction(
+     const { base, recordedAt, durationMs } = validPart(noteId, meta);
+     const admin = createAdminClient();
+ 
+-    const { data: item, error: itemError } = await admin
+-      .from("trip_plan_items")
+-      .select("id, trip_id, kind, company_id, day, title")
+-      .eq("id", itemId)
+-      .maybeSingle();
+-    if (itemError) throw new Error(`Item read failed: ${itemError.message}`);
+-    if (!item) throw new Error("ITEM_NOT_FOUND");
+-    if (item.kind !== "visit" || !item.company_id) throw new Error("NOT_A_COMPANY_VISIT");
+-    if (!canWriteOnTrip(reader, item.trip_id)) throw new Error("SIGN_IN_FOR_NOTES");
++    const place = await placeFor(anchor);
++    if (!canWriteAt(reader, place)) throw new Error("SIGN_IN_FOR_NOTES");
+ 
+-    const { data: note, error: noteError } = await admin
+-      .from("company_visit_notes")
+-      .select("id, trip_id, plan_item_id, author_profile_id, author_email")
+-      .eq("id", noteId)
+-      .maybeSingle();
++    const { data: note, error: noteError } = await admin.from("company_visit_notes").select(PLACE_COLUMNS).eq("id", noteId).maybeSingle();
+     if (noteError) throw new Error(`Note read failed: ${noteError.message}`);
+     if (note) {
+-      if (note.plan_item_id !== itemId) throw new Error("NOTE_NOT_FOUND");
++      if (!isAt(note, place)) throw new Error("NOTE_NOT_FOUND");
+       if (!canEditNote(reader, note)) throw new Error("NOT_NOTE_AUTHOR");
+     }
+ 
+@@ -100,15 +90,12 @@ export async function recordingUploadAction(
+     // Every check is behind us: only now does a note get made.
+     if (!note) {
+       try {
+-        await insertNoteRow({ ...item, company_id: item.company_id }, reader, { id: noteId, content: EMPTY_DOC, text: "", template: null, share: false });
++        // Not shared: a meeting note made by its recording is Wolthers only until the writer says otherwise.
++        await insertNoteAt(place, reader, { id: noteId, content: EMPTY_DOC, text: "", template: null, share: false });
+       } catch (e) {
+-        // Another upload (a second tab) may have made the note a moment ago: use it if it is this visit's and ours.
+-        const { data: made } = await admin
+-          .from("company_visit_notes")
+-          .select("id, trip_id, plan_item_id, author_profile_id, author_email")
+-          .eq("id", noteId)
+-          .maybeSingle();
+-        if (!made || made.plan_item_id !== itemId || !canEditNote(reader, made)) throw e;
++        // Another upload (a second tab) may have made the note a moment ago: use it if it is this place's and ours.
++        const { data: made } = await admin.from("company_visit_notes").select(PLACE_COLUMNS).eq("id", noteId).maybeSingle();
++        if (!made || !isAt(made, place) || !canEditNote(reader, made)) throw e;
+       }
+     }
+     const path = `${noteId}/${meta.id}.${audioExtension(base)}`;
+diff --git a/src/components/calendar/CalendarPage.test.tsx b/src/components/calendar/CalendarPage.test.tsx
+index d84bbf6..0b2765f 100644
+--- a/src/components/calendar/CalendarPage.test.tsx
++++ b/src/components/calendar/CalendarPage.test.tsx
+@@ -576,7 +576,7 @@ describe("CalendarPage", () => {
+       const coox = t.items.find((i) => i.title === "Cooxupé")!;
+       coox.companyId = "c-coox";
+       const note = {
+-        id: "n1", planItemId: coox.id, companyId: "c-coox", text: "Bought 300 bags", template: null, shareWithHost: false,
++        id: "n1", kind: "visit", meeting: null, planItemId: coox.id, companyId: "c-coox", text: "Bought 300 bags", template: null, shareWithHost: false,
+         content: { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "Bought 300 bags" }] }] },
+         authorName: "Daniel", mine: false, canEdit: false, canDelete: false, createdAt: "2027-07-07T13:05:00Z",
+         updatedAt: "2027-07-07T13:05:00Z", photos: [], recordings: [], cropEstimate: null,
+diff --git a/src/components/calendar/VisitPopover.test.tsx b/src/components/calendar/VisitPopover.test.tsx
+index 52d90b8..6bbad71 100644
+--- a/src/components/calendar/VisitPopover.test.tsx
++++ b/src/components/calendar/VisitPopover.test.tsx
+@@ -32,6 +32,8 @@ import VisitPopover from "./VisitPopover";
+ 
+ const note = (id: string, text: string): VisitNote => ({
+   id,
++  kind: "visit",
++  meeting: null,
+   planItemId: "v1",
+   companyId: "c1",
+   content: { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text }] }] },
+diff --git a/src/components/itinerary/ItineraryPage.test.tsx b/src/components/itinerary/ItineraryPage.test.tsx
+index 5dd7590..b1b3d5d 100644
+--- a/src/components/itinerary/ItineraryPage.test.tsx
++++ b/src/components/itinerary/ItineraryPage.test.tsx
+@@ -259,6 +259,8 @@ describe("ItineraryPage", () => {
+   describe("visit notes", () => {
+     const visitNote = (id: string, text: string, extra: Partial<VisitNote> = {}): VisitNote => ({
+       id,
++      kind: "visit",
++      meeting: null,
+       planItemId: null,
+       companyId: "c-coox",
+       content: { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text }] }] },
+diff --git a/src/components/itinerary/ItineraryPage.tsx b/src/components/itinerary/ItineraryPage.tsx
+index 202a94d..5a56fa6 100644
+--- a/src/components/itinerary/ItineraryPage.tsx
++++ b/src/components/itinerary/ItineraryPage.tsx
+@@ -10,6 +10,7 @@ import { programmeRows } from "@/lib/trips/programme";
+ import { isLegKind, isPlaceKind, type PlanItem, type TripView } from "@/lib/trips/types";
+ import { scrollTarget } from "@/lib/trips/scroll-target";
+ import type { ThemePref } from "@/lib/prefs";
++import { meetingAnchor } from "@/lib/notes/anchor";
+ import type { VisitNote } from "@/lib/notes/types";
+ import VisitNotes from "@/components/notes/VisitNotes";
+ import DayWeatherLine from "@/components/weather/DayWeatherLine";
+@@ -139,9 +140,22 @@ function Row({ item, whole, isStaff, dim }: { item: PlanItem; whole: PlanItem; i
+ /** What the Notes sections need; absent (link-only visitors) means none show. */
+ type NotesFor = { notes: Record<string, VisitNote[]>; writer: boolean; timeZone: string; draftOwner: string | null };
+ 
+-function DayCard({ trip, day, index, items, isStaff, today, first, last, weather, notes }: {
++/** The trip's meeting notes, by day anchor (lib/notes/anchor.ts), and whether this reader writes them (staff). */
++export type MeetingsFor = { tripId: string; notes: Record<string, VisitNote[]>; writer: boolean };
++
++/**
++ * A day has a Meetings part when it has meeting notes this reader may see, or, for staff, when it is today or
++ * before: a meeting has happened or is happening, so a future day doesn't offer one.
++ */
++function hasMeetings(meetings: MeetingsFor | undefined, day: string, today: string): boolean {
++  if (!meetings) return false;
++  return (meetings.notes[meetingAnchor(meetings.tripId, day)]?.length ?? 0) > 0 || (meetings.writer && day <= today);
++}
++
++function DayCard({ trip, day, index, items, isStaff, today, first, last, weather, notes, meetings }: {
+   weather?: DayWeather; trip: TripView; day: string; index: number; items: PlanItem[]; isStaff: boolean; today: string; first: boolean; last: boolean;
+   notes?: NotesFor;
++  meetings?: MeetingsFor;
+ }) {
+   const status = day < today ? "past" : day === today ? "current" : "future";
+   const header =
+@@ -219,26 +233,52 @@ function DayCard({ trip, day, index, items, isStaff, today, first, last, weather
+             </div>
+           </div>
+         ))}
++        {notes && meetings && hasMeetings(meetings, day, today) && (
++          // Notes outside the visits: in the car, over dinner, between meetings. Lined up with the visits' text from md up.
++          <div className="px-3 py-3 md:py-4 md:pl-24 md:pr-4">
++            <VisitNotes
++              itemId={meetingAnchor(meetings.tripId, day)}
++              tripKey={trip.key}
++              initial={meetings.notes[meetingAnchor(meetings.tripId, day)] ?? []}
++              canWrite={meetings.writer}
++              surface="trip"
++              timeZone={notes.timeZone}
++              headingLevel={4}
++              draftOwner={notes.draftOwner}
++              visit={{ title: "Meeting", when: formatDayDate(day) }}
++            />
++          </div>
++        )}
+       </div>
+     </div>
+   );
+ }
+ 
+-export default function ItineraryPage({ trip, isStaff, account = null, theme = "auto", weather, notes, noteWriter = false, draftOwner = null, children }: {
++export default function ItineraryPage({ trip, isStaff, account = null, theme = "auto", weather, notes, noteWriter = false, draftOwner = null, meetings, children }: {
+   trip: TripView; isStaff: boolean; account?: TripAccount | null; theme?: ThemePref; weather?: Record<string, DayWeather>;
+   /** Notes by visit, for staff and signed-in clients only; absent means no Notes section. */
+   notes?: Record<string, VisitNote[]>;
+   noteWriter?: boolean;
+   /** Whose drafts a composer keeps on this device (an opaque id from the server); none without it. */
+   draftOwner?: string | null;
++  /** Meeting notes by day, for the same readers as notes; absent means no Meetings parts. */
++  meetings?: MeetingsFor;
+   children?: React.ReactNode;
+ }) {
+-  const days = [...new Set(trip.items.flatMap((i) => (i.endDay ? tripDays(i.day, i.endDay) : [i.day])))].sort();
+   // Day numbers follow the trip's calendar (as in the email), even when a day has nothing planned.
+   const calendar = tripDays(trip.startDate, trip.endDate);
+   const dayNumber = (day: string, fallback: number) => (calendar.includes(day) ? calendar.indexOf(day) : fallback);
+   const timeZone = tripTimeZone(trip);
+   const today = tripToday(trip, timeZone);
++  // The planned days, and the days with meeting notes. Staff get today's card during the trip, plan or not, for a meeting note.
++  const meetingDays =
++    notes && meetings
++      ? [
++          ...calendar.filter((d) => meetings.notes[meetingAnchor(meetings.tripId, d)]?.length),
++          ...(meetings.writer && calendar.includes(today) ? [today] : []),
++        ]
++      : [];
++  const days = [...new Set([...trip.items.flatMap((i) => (i.endDay ? tripDays(i.day, i.endDay) : [i.day])), ...meetingDays])].sort();
+   const notesFor = notes ? { notes, writer: noteWriter, timeZone, draftOwner } : undefined;
+   const hasMap = trip.items.some((i) => i.place) || trip.items.some((i) => i.polyline);
+ 
+@@ -306,6 +346,7 @@ export default function ItineraryPage({ trip, isStaff, account = null, theme = "
+               last={i === days.length - 1}
+               weather={weather?.[day]}
+               notes={notesFor}
++              meetings={meetings}
+             />
+           ))}
+           {weather && Object.keys(weather).length > 0 && (
+diff --git a/src/components/notes/CropEstimateBox.test.tsx b/src/components/notes/CropEstimateBox.test.tsx
+index 964c015..5299b7f 100644
+--- a/src/components/notes/CropEstimateBox.test.tsx
++++ b/src/components/notes/CropEstimateBox.test.tsx
+@@ -9,6 +9,8 @@ import CropEstimateBox from "./CropEstimateBox";
+ 
+ const note = (extra: Partial<VisitNote> = {}): VisitNote => ({
+   id: "n1",
++  kind: "visit",
++  meeting: null,
+   planItemId: "i1",
+   companyId: "c1",
+   content: { type: "doc", content: [{ type: "paragraph" }] },
+diff --git a/src/components/notes/MeetingDetails.tsx b/src/components/notes/MeetingDetails.tsx
+new file mode 100644
+index 0000000..b9c5f74
+--- /dev/null
++++ b/src/components/notes/MeetingDetails.tsx
+@@ -0,0 +1,187 @@
++"use client";
++
++import { useEffect, useId, useRef, useState } from "react";
++import type { MeetingInfo } from "@/lib/notes/types";
++import { NO_ZOOM, TAP, TONES, type NotesSurface } from "./tone";
++
++type Hit = {
++  id: string;
++  name: string;
++  fantasyName: string | null;
++  city: string | null;
++  state: string | null;
++  country: string | null;
++};
++
++const MAX_TITLE = 120;
++const SEARCH_DELAY_MS = 250;
++const SHOWN = 6;
++
++const nameOf = (c: Hit) => c.fantasyName?.trim() || c.name;
++const placeOf = (c: Hit) =>
++  [c.city, c.state || c.country].filter(Boolean).join(", ");
++
++// A meeting note's own details, above its text: what the meeting was, and who it was with (a company in sys, or
++// none). Both optional. The company is found as on the planner (staff only, from 2 letters); with no signal the
++// search says so, and the company can be added later.
++export default function MeetingDetails({
++  value,
++  onChange,
++  surface,
++  disabled = false,
++}: {
++  value: MeetingInfo;
++  onChange: (next: MeetingInfo) => void;
++  surface: NotesSurface;
++  disabled?: boolean;
++}) {
++  const tone = TONES[surface];
++  const titleId = useId();
++  const withId = useId();
++  const [query, setQuery] = useState("");
++  const [hits, setHits] = useState<Hit[]>([]);
++  const [searchState, setSearchState] = useState<
++    "idle" | "searching" | "none" | "offline"
++  >("idle");
++  const ticket = useRef(0);
++
++  useEffect(() => {
++    const q = query.trim();
++    const mine = ++ticket.current;
++    if (q.length < 2) {
++      setHits([]);
++      setSearchState("idle");
++      return;
++    }
++    setSearchState("searching");
++    const timer = setTimeout(async () => {
++      try {
++        const res = await fetch(
++          `/api/companies/search?q=${encodeURIComponent(q)}`,
++          { cache: "no-store" },
++        );
++        if (mine !== ticket.current) return;
++        if (!res.ok) throw new Error(String(res.status));
++        const body = (await res.json()) as { companies?: Hit[] };
++        const found = Array.isArray(body.companies)
++          ? body.companies.slice(0, SHOWN)
++          : [];
++        setHits(found);
++        setSearchState(found.length ? "idle" : "none");
++      } catch {
++        if (mine !== ticket.current) return;
++        setHits([]);
++        setSearchState("offline");
++      }
++    }, SEARCH_DELAY_MS);
++    return () => clearTimeout(timer);
++  }, [query]);
++
++  function pick(c: Hit) {
++    onChange({ ...value, companyId: c.id, companyName: nameOf(c) });
++    setQuery("");
++    setHits([]);
++  }
++
++  const field = `w-full rounded-md border px-2.5 py-1.5 text-sm ${tone.field} ${NO_ZOOM} ${TAP}`;
++  return (
++    <div data-meeting-details="" className="grid gap-2 sm:grid-cols-2">
++      <div>
++        <label
++          htmlFor={titleId}
++          className={`mb-0.5 block text-xs font-medium ${tone.dim}`}
++        >
++          What was it?
++        </label>
++        <input
++          id={titleId}
++          type="text"
++          value={value.title}
++          maxLength={MAX_TITLE}
++          disabled={disabled}
++          placeholder="Dinner with the buyers, car to Varginha…"
++          onChange={(e) => onChange({ ...value, title: e.target.value })}
++          className={field}
++        />
++      </div>
++      <div>
++        <label
++          htmlFor={withId}
++          className={`mb-0.5 block text-xs font-medium ${tone.dim}`}
++        >
++          With
++        </label>
++        {value.companyId ? (
++          <div
++            className={`flex items-center gap-2 rounded-md border px-2.5 py-1 text-sm ${tone.field} ${TAP}`}
++          >
++            <span id={withId} className="min-w-0 flex-1 truncate">
++              {value.companyName ?? "A company"}
++            </span>
++            <button
++              type="button"
++              disabled={disabled}
++              aria-label={`Remove ${value.companyName ?? "the company"}`}
++              onClick={() =>
++                onChange({ ...value, companyId: null, companyName: null })
++              }
++              className={`flex-none rounded px-1.5 text-base leading-none ${tone.dim} ${TAP}`}
++            >
++              ×
++            </button>
++          </div>
++        ) : (
++          <>
++            <input
++              id={withId}
++              type="search"
++              value={query}
++              disabled={disabled}
++              autoComplete="off"
++              placeholder="A company (optional)"
++              onChange={(e) => setQuery(e.target.value)}
++              className={field}
++            />
++            {hits.length > 0 && (
++              <ul
++                aria-label="Companies found"
++                className={`mt-1 overflow-hidden rounded-md border ${tone.line}`}
++              >
++                {hits.map((c) => (
++                  <li
++                    key={c.id}
++                    className={`border-b last:border-b-0 ${tone.line}`}
++                  >
++                    <button
++                      type="button"
++                      disabled={disabled}
++                      onClick={() => pick(c)}
++                      className={`block w-full px-2.5 py-1.5 text-left text-sm ${TAP}`}
++                    >
++                      <span className={tone.ink}>{nameOf(c)}</span>
++                      {placeOf(c) && (
++                        <span className={`ml-1.5 text-xs ${tone.dim}`}>
++                          {placeOf(c)}
++                        </span>
++                      )}
++                    </button>
++                  </li>
++                ))}
++              </ul>
++            )}
++            {searchState === "none" && (
++              <p className={`mt-1 text-xs ${tone.dim}`}>
++                No company by that name in sys.
++              </p>
++            )}
++            {searchState === "offline" && (
++              <p className={`mt-1 text-xs ${tone.dim}`}>
++                No signal to search. Add the company later.
++              </p>
++            )}
++          </>
++        )}
++      </div>
++    </div>
++  );
++}
+diff --git a/src/components/notes/NoteReader.test.tsx b/src/components/notes/NoteReader.test.tsx
+index 9fe9747..2267d94 100644
+--- a/src/components/notes/NoteReader.test.tsx
++++ b/src/components/notes/NoteReader.test.tsx
+@@ -25,6 +25,8 @@ const doc = (text: string): NoteDoc => ({ type: "doc", content: [{ type: "paragr
+ 
+ const note = (extra: Partial<VisitNote> = {}): VisitNote => ({
+   id: "n1",
++  kind: "visit",
++  meeting: null,
+   planItemId: "i1",
+   companyId: "c1",
+   content: doc("Harvest ends in July"),
+diff --git a/src/components/notes/NoteReader.tsx b/src/components/notes/NoteReader.tsx
+index 4af9932..eac1cdf 100644
+--- a/src/components/notes/NoteReader.tsx
++++ b/src/components/notes/NoteReader.tsx
+@@ -140,7 +140,9 @@ export default function NoteReader({
+         <time dateTime={note.createdAt} className={tone.dim}>
+           {formatNoteTime(note.createdAt, timeZone)}
+         </time>
+-        {note.shareWithHost && <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${tone.chip}`}>Shared with host</span>}
++        {!note.meeting && note.shareWithHost && <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${tone.chip}`}>Shared with host</span>}
++        {note.meeting?.companyName && <span className={tone.ink2}>With {note.meeting.companyName}</span>}
++        {note.meeting && !note.shareWithHost && <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${tone.chip}`}>Wolthers only</span>}
+       </div>
+       {note.text.trim() !== "" && <LazyNoteEditor value={note.content} editable={false} surface={surface} handleRef={editorHandle} noteId={note.id} />}
+       {note.photos.length > 0 && (
+diff --git a/src/components/notes/NoteRow.test.tsx b/src/components/notes/NoteRow.test.tsx
+index 82d5a2f..3a336a1 100644
+--- a/src/components/notes/NoteRow.test.tsx
++++ b/src/components/notes/NoteRow.test.tsx
+@@ -5,6 +5,8 @@ import NoteRow from "./NoteRow";
+ 
+ const note = (extra: Partial<VisitNote> = {}): VisitNote => ({
+   id: "n1",
++  kind: "visit",
++  meeting: null,
+   planItemId: "i1",
+   companyId: "c1",
+   content: { type: "doc", content: [] },
+@@ -64,3 +66,32 @@ describe("NoteRow", () => {
+     expect(row.outerHTML).not.toContain("cal-");
+   });
+ });
++
++describe("NoteRow: a meeting note", () => {
++  const meeting = (extra: Partial<VisitNote> = {}) =>
++    note({ kind: "meeting", planItemId: null, companyId: null, meeting: { title: "Car to Varginha", companyId: null, companyName: null }, ...extra });
++
++  it("leads with its title, and says Wolthers only unless everyone on the trip may read it", () => {
++    const { rerender } = render(<NoteRow note={meeting()} surface="trip" timeZone="America/Sao_Paulo" waitingHere={false} onOpen={() => {}} />);
++    const button = screen.getByRole("button", { name: "Car to Varginha meeting note by Ann, 7 Jul 2027, 10:05" });
++    expect(button).toHaveTextContent("Car to Varginha");
++    expect(button).toHaveTextContent("Wolthers only");
++    expect(button).not.toHaveTextContent("Shared with host");
++    rerender(<NoteRow note={meeting({ shareWithHost: true })} surface="trip" timeZone="America/Sao_Paulo" waitingHere={false} onOpen={() => {}} />);
++    expect(screen.getByRole("button")).not.toHaveTextContent("Wolthers only");
++    expect(screen.getByRole("button")).not.toHaveTextContent("Shared with host");
++  });
++
++  it("names the company it was with, and is called Meeting with no title", () => {
++    render(
++      <NoteRow
++        note={meeting({ companyId: "c9", meeting: { title: "  ", companyId: "c9", companyName: "Nordic" } })}
++        surface="trip"
++        timeZone="America/Sao_Paulo"
++        waitingHere={false}
++        onOpen={() => {}}
++      />,
++    );
++    expect(screen.getByRole("button", { name: /^Meeting note by Ann/ })).toHaveTextContent("Meeting · with Nordic");
++  });
++});
+diff --git a/src/components/notes/NoteRow.tsx b/src/components/notes/NoteRow.tsx
+index 08e663d..ac53357 100644
+--- a/src/components/notes/NoteRow.tsx
++++ b/src/components/notes/NoteRow.tsx
+@@ -9,10 +9,13 @@ function firstLine(text: string): string {
+   return text.split("\n").find((l) => l.trim() !== "")?.trim() ?? "";
+ }
+ 
++/** A meeting note's title, or "Meeting" for one with none. */
++export const meetingTitle = (note: VisitNote): string => note.meeting?.title.trim() || "Meeting";
++
+ const count = (n: number, what: string) => `${n} ${what}${n === 1 ? "" : "s"}`;
+ 
+ // One note in the list, as one button: who wrote it and when, its first line, what it holds besides text, and
+-// whether it is shared with the host. Opening it is the caller's: the writer for a note you can edit, a reader for the rest.
++// whether it is shared with the host. A meeting note leads with its title and company, and says when it is Wolthers only. Opening it is the caller's: the writer for a note you can edit, a reader for the rest.
+ export default function NoteRow({
+   note,
+   surface,
+@@ -30,20 +33,28 @@ export default function NoteRow({
+   const tone = TONES[surface];
+   const time = formatNoteTime(note.createdAt, timeZone);
+   const line = firstLine(note.text);
++  const meeting = note.meeting;
+   const media = [note.photos.length > 0 ? count(note.photos.length, "photo") : null, note.recordings.length > 0 ? count(note.recordings.length, "recording") : null].filter(Boolean).join(" · ");
+   return (
+     <button
+       type="button"
+-      aria-label={`Note by ${note.authorName}, ${time}`}
++      aria-label={`${!meeting ? "Note" : meeting.title.trim() ? `${meeting.title.trim()} meeting note` : "Meeting note"} by ${note.authorName}, ${time}`}
+       onClick={onOpen}
+       className={`block w-full rounded-lg border p-2.5 text-left ${tone.line} ${TAP}`}
+     >
++      {meeting && (
++        <span className={`mb-1 block truncate text-sm font-semibold ${tone.ink}`}>
++          {meetingTitle(note)}
++          {meeting.companyName && <span className={`font-normal ${tone.dim}`}> · with {meeting.companyName}</span>}
++        </span>
++      )}
+       <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+         <span className={`font-semibold ${tone.ink}`}>{note.authorName}</span>
+         <time dateTime={note.createdAt} className={tone.dim}>
+           {time}
+         </time>
+-        {note.shareWithHost && <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${tone.chip}`}>Shared with host</span>}
++        {!meeting && note.shareWithHost && <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${tone.chip}`}>Shared with host</span>}
++        {meeting && !note.shareWithHost && <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${tone.chip}`}>Wolthers only</span>}
+         {waitingHere && <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${tone.chip}`}>Waiting to upload</span>}
+       </span>
+       <span className={`mt-1 block truncate text-sm ${line ? tone.ink : tone.dim}`}>{line || "Photos and recordings only"}</span>
+diff --git a/src/components/notes/NoteTimers.test.tsx b/src/components/notes/NoteTimers.test.tsx
+index 3daa7e4..3b61e9d 100644
+--- a/src/components/notes/NoteTimers.test.tsx
++++ b/src/components/notes/NoteTimers.test.tsx
+@@ -34,7 +34,7 @@ const CHANGED_ELSEWHERE = "This note was changed on another device.";
+ const stamp = (n: number) => `2027-07-09T10:00:0${n}.000Z`;
+ const doc = (text: string): NoteDoc => ({ type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text }] }] });
+ const serverNote = (extra: Partial<VisitNote> = {}): VisitNote => ({
+-  id: SERVER_ID, planItemId: "i1", companyId: "c1", content: doc("Saved text"), text: "Saved text", template: null, shareWithHost: false,
++  id: SERVER_ID, kind: "visit", meeting: null, planItemId: "i1", companyId: "c1", content: doc("Saved text"), text: "Saved text", template: null, shareWithHost: false,
+   authorName: "Daniel", mine: true, canEdit: true, canDelete: true, createdAt: "2027-07-09T09:00:00Z", updatedAt: stamp(0),
+   photos: [], recordings: [], cropEstimate: null, ...extra,
+ });
+diff --git a/src/components/notes/NoteWriter.test.tsx b/src/components/notes/NoteWriter.test.tsx
+index fd42370..c18b914 100644
+--- a/src/components/notes/NoteWriter.test.tsx
++++ b/src/components/notes/NoteWriter.test.tsx
+@@ -57,6 +57,8 @@ const p = (text: string): NoteDoc => ({ type: "paragraph", content: [{ type: "te
+ const h2 = (text: string): NoteDoc => ({ type: "heading", attrs: { level: 2 }, content: [{ type: "text", text }] });
+ const serverNote = (extra: Partial<VisitNote> = {}): VisitNote => ({
+   id: SERVER_ID,
++  kind: "visit",
++  meeting: null,
+   planItemId: "i1",
+   companyId: "c1",
+   content: doc(p("Saved text")),
+@@ -1285,3 +1287,73 @@ describe("NoteWriter: the live transcript", () => {
+     expect(screen.queryByRole("region", { name: "Live transcript" })).toBeNull();
+   });
+ });
++
++describe("NoteWriter: a meeting note", () => {
++  const ANCHOR = "meeting:5f0e6d7c-8b9a-4c1d-9e2f-3a4b5c6d7e8f:2027-07-09";
++  const DAY = { title: "Meeting", when: "Fri 9 Jul" };
++  const meetingScreen = (name = "Meeting") => screen.getByRole("dialog", { name: `Meeting note: ${name}` });
++  const searchReplies = (reply: () => unknown) =>
++    vi.stubGlobal(
++      "fetch",
++      vi.fn(async (url: string) => (String(url).startsWith("/api/companies/search") ? reply() : { ok: true, status: 200, json: async () => ({}) })),
++    );
++
++  it("asks what it was and who it was with, and Who can read in place of Share with host; it starts Wolthers only", async () => {
++    write({ itemId: ANCHOR, visit: DAY, surface: "trip" });
++    await box();
++    const bar = meetingScreen().querySelector("[data-note-status]") as HTMLElement;
++    expect(within(bar).queryByRole("checkbox", { name: "Share with host" })).toBeNull();
++    expect(within(bar).getByRole("combobox", { name: "Who can read" })).toHaveValue("staff");
++    expect(screen.getByRole("textbox", { name: "What was it?" })).toHaveValue("");
++    expect(screen.getByRole("searchbox", { name: "With" })).toHaveValue("");
++  });
++
++  it("a visit note has neither", async () => {
++    write();
++    await box();
++    expect(screen.queryByRole("textbox", { name: "What was it?" })).toBeNull();
++    expect(screen.queryByRole("combobox", { name: "Who can read" })).toBeNull();
++  });
++
++  it("sends its title, company and readers with the note, and the top bar takes the title", async () => {
++    searchReplies(() => ({
++      ok: true,
++      status: 200,
++      json: async () => ({ companies: [{ id: "c9", name: "Nordic Roasters AB", fantasyName: "Nordic", city: "Malmö", state: null, country: "Sweden" }] }),
++    }));
++    write({ itemId: ANCHOR, visit: DAY, surface: "trip" });
++    paste(await box(), "Push them on the 17/18 screen");
++    fireEvent.change(screen.getByRole("textbox", { name: "What was it?" }), { target: { value: "Dinner with the buyers" } });
++    expect(meetingScreen("Dinner with the buyers")).toBeInTheDocument();
++    fireEvent.change(screen.getByRole("searchbox", { name: "With" }), { target: { value: "nord" } });
++    fireEvent.click(await within(await screen.findByRole("list", { name: "Companies found" })).findByRole("button", { name: /Nordic/ }));
++    expect(screen.getByRole("button", { name: "Remove Nordic" })).toBeInTheDocument();
++    fireEvent.change(screen.getByRole("combobox", { name: "Who can read" }), { target: { value: "trip" } });
++    fireEvent.click(within(meetingScreen("Dinner with the buyers")).getByRole("button", { name: "Done" }));
++    await waitFor(() => expect(spies.onClose).toHaveBeenCalled());
++    expect(h.save).toHaveBeenCalledWith(ANCHOR, {
++      newId: anId,
++      content: doc(p("Push them on the 17/18 screen")),
++      shareWithHost: true,
++      template: null,
++      meeting: { title: "Dinner with the buyers", companyId: "c9" },
++    });
++  });
++
++  it("keeps the title and company on the device with the note", async () => {
++    write({ itemId: ANCHOR, visit: DAY, surface: "trip", draftOwner: OWNER });
++    paste(await box(), "Car to Varginha");
++    fireEvent.change(screen.getByRole("textbox", { name: "What was it?" }), { target: { value: "Car to Varginha" } });
++    await waitFor(async () => expect((await storedNotes(OWNER))[0]?.meeting).toEqual({ title: "Car to Varginha", companyId: null, companyName: null }));
++  });
++
++  it("with no signal, the company search says so, and the note goes on without one", async () => {
++    searchReplies(() => {
++      throw new TypeError("Failed to fetch");
++    });
++    write({ itemId: ANCHOR, visit: DAY, surface: "trip" });
++    await box();
++    fireEvent.change(screen.getByRole("searchbox", { name: "With" }), { target: { value: "cooxupe" } });
++    expect(await screen.findByText("No signal to search. Add the company later.")).toBeInTheDocument();
++  });
++});
+diff --git a/src/components/notes/NoteWriter.tsx b/src/components/notes/NoteWriter.tsx
+index baded17..3c1ae35 100644
+--- a/src/components/notes/NoteWriter.tsx
++++ b/src/components/notes/NoteWriter.tsx
+@@ -1,6 +1,7 @@
+ "use client";
+ 
+ import { useEffect, useMemo, useRef, useState } from "react";
++import { isMeetingAnchor } from "@/lib/notes/anchor";
+ import { docText } from "@/lib/notes/doc";
+ import { deletePrompt } from "@/lib/notes/format";
+ import { dropLive } from "@/lib/notes/live-store";
+@@ -18,6 +19,7 @@ import AddSectionMenu from "./AddSectionMenu";
+ import { deleteNoteEverywhere } from "./delete-note";
+ import LazyNoteEditor from "./LazyNoteEditor";
+ import LivePanel from "./LivePanel";
++import MeetingDetails from "./MeetingDetails";
+ import type { NoteEditorHandle } from "./NoteEditor";
+ import NoteMore, { type MoreItem } from "./NoteMore";
+ import NotePhotos, { CameraIcon, COPY } from "./NotePhotos";
+@@ -33,6 +35,12 @@ import { useWide } from "./useWide";
+ 
+ export const NOT_KEPT = "This note isn't saved yet and this device can't keep it. Close anyway?";
+ 
++/** Who reads a meeting note: the note's share flag, off for Wolthers only (the default). */
++export const AUDIENCES = [
++  { label: "Wolthers only", trip: false },
++  { label: "Everyone on the trip", trip: true },
++] as const;
++
+ // Writes a note, new or saved, on the full-screen note screen. There is no Save: the session (useNoteSession) keeps
+ // every change on the device at once and sends it a few seconds later, and the top bar says where the note stands.
+ // Done and Close are the only ways out (Escape is Close), and both end the same way: a take in progress stops, the
+@@ -54,6 +62,7 @@ export default function NoteWriter({
+   onDeleted,
+   onNoteId,
+ }: {
++  /** Where the note is written (lib/notes/anchor.ts): a visit's id, or a trip's day of meeting notes. */
+   itemId: string;
+   /** The note as the server has it, once the list has it; null for a new one. */
+   note: VisitNote | null;
+@@ -77,6 +86,8 @@ export default function NoteWriter({
+ }) {
+   const tone = TONES[surface];
+   const owner = draftOwner;
++  // A meeting note on a trip's day: its title and company above the text, and "Who can read" for "Share with host".
++  const isMeeting = isMeetingAnchor(itemId);
+   const picker = useRef<{ open(): void }>(null);
+   const recorder = useRef<{ stop(): Promise<{ allKept: boolean }> }>(null);
+   const [recording, setRecording] = useState(false);
+@@ -292,7 +303,13 @@ export default function NoteWriter({
+     // Below 900 px the top bar has no room for these. Not before the note has opened: they would change a note whose
+     // saved copy on this device has not been read yet.
+     if (!leaving) TEMPLATES.forEach((t, i) => moreItems.push({ label: t.name, checked: t.id === session.template, radio: true, heading: i === 0 ? "Note type" : undefined, onSelect: () => pick(t.id) }));
+-    moreItems.push({ label: "Share with host", checked: session.shareWithHost, onSelect: () => session.setShareWithHost(!session.shareWithHost) });
++    if (isMeeting) {
++      AUDIENCES.forEach((a, i) =>
++        moreItems.push({ label: a.label, checked: session.shareWithHost === a.trip, radio: true, heading: i === 0 ? "Who can read" : undefined, onSelect: () => session.setShareWithHost(a.trip) }),
++      );
++    } else {
++      moreItems.push({ label: "Share with host", checked: session.shareWithHost, onSelect: () => session.setShareWithHost(!session.shareWithHost) });
++    }
+   }
+   if (canDelete) moreItems.push({ label: "Delete this note", danger: true, onSelect: () => void remove() });
+   const add = <AddSectionMenu surface={surface} staff={cropAllowed} onAdd={addSection} compact={!wide} disabled={leaving} />;
+@@ -302,6 +319,24 @@ export default function NoteWriter({
+       Share with host
+     </label>
+   );
++  // A meeting note's "Share with host": Wolthers only (the default), or everyone on the trip.
++  const audience = (
++    <select
++      aria-label="Who can read"
++      value={session.shareWithHost ? "trip" : "staff"}
++      disabled={!ready || leaving}
++      onChange={(e) => session.setShareWithHost(e.target.value === "trip")}
++      className={`rounded-md border px-2 py-1 text-xs ${tone.field} ${TAP}`}
++    >
++      {AUDIENCES.map((a) => (
++        <option key={a.label} value={a.trip ? "trip" : "staff"}>
++          {a.label}
++        </option>
++      ))}
++    </select>
++  );
++  // What the top bar calls the note: a meeting note by its title as it is typed, once it has one.
++  const heading = isMeeting ? session.meeting?.title.trim() || visit.title : visit.title;
+   const saveLine = (
+     <SaveState
+       status={session.status}
+@@ -342,8 +377,8 @@ export default function NoteWriter({
+   );
+   return (
+     <NoteScreen
+-      label={`Note on ${visit.title}`}
+-      title={visit.title}
++      label={isMeeting ? `Meeting note: ${heading}` : `Note on ${visit.title}`}
++      title={heading}
+       when={visit.when}
+       surface={surface}
+       wide
+@@ -355,7 +390,7 @@ export default function NoteWriter({
+         wide ? (
+           <div className="flex items-center gap-3">
+             {ready && <NoteTypeMenu value={session.template} surface={surface} onPick={pick} disabled={leaving} />}
+-            {ready && share}
++            {ready && (isMeeting ? audience : share)}
+             {saveLine}
+           </div>
+         ) : (
+@@ -442,6 +477,7 @@ export default function NoteWriter({
+           {note && crop && (cropOpen || note.template === "crop-report") && (
+             <CropEstimateBox note={note} visitDay={crop.visitDay} companyName={crop.companyName} surface={surface} timeZone={timeZone} startOpen onAdded={onChanged} />
+           )}
++          {isMeeting && ready && session.meeting && <MeetingDetails value={session.meeting} onChange={session.setMeeting} surface={surface} disabled={leaving} />}
+           <LazyNoteEditor value={doc} onChange={edit} editable={!leaving} surface={surface} placeholder="Write your note…" handleRef={editorHandle} onCursor={setCursor} noteId={noteId} fill />
+           <NotePhotos
+             noteId={session.onServer ? noteId : null}
+diff --git a/src/components/notes/VisitNotes.test.tsx b/src/components/notes/VisitNotes.test.tsx
+index 2dc1be6..0a69ded 100644
+--- a/src/components/notes/VisitNotes.test.tsx
++++ b/src/components/notes/VisitNotes.test.tsx
+@@ -46,6 +46,8 @@ const p = (text: string): NoteDoc => ({ type: "paragraph", content: [{ type: "te
+ 
+ const note = (id: string, extra: Partial<VisitNote> = {}): VisitNote => ({
+   id,
++  kind: "visit",
++  meeting: null,
+   planItemId: "i1",
+   companyId: "c1",
+   content: doc(p(`Text of ${id}`)),
+@@ -759,3 +761,46 @@ describe("VisitNotes: crop estimates (staff)", () => {
+     await waitFor(() => expect(screen.getByText("26/27 · Arabica 4.2 · Conilon — · Total 4.2 million bags")).toBeInTheDocument());
+   });
+ });
++
++describe("VisitNotes: a day's meeting notes", () => {
++  const ANCHOR = "meeting:5f0e6d7c-8b9a-4c1d-9e2f-3a4b5c6d7e8f:2027-07-09";
++  const DAY = { title: "Meeting", when: "Fri 9 Jul" };
++  const DINNER = note("dinner", {
++    kind: "meeting",
++    planItemId: null,
++    companyId: "c9",
++    meeting: { title: "Dinner with the buyers", companyId: "c9", companyName: "Nordic" },
++    authorName: "Daniel",
++    shareWithHost: true,
++    createdAt: "2027-07-09T23:00:00Z",
++  });
++  const CAR = note("car", { kind: "meeting", planItemId: null, companyId: null, meeting: { title: "", companyId: null, companyName: null }, authorName: "Daniel" });
++
++  it("is headed Meetings, offers a Meeting note, and lists each by its title and company; Wolthers only shows", () => {
++    show({ itemId: ANCHOR, visit: DAY, initial: [CAR, DINNER], surface: "trip", headingLevel: 4 });
++    expect(screen.getByRole("heading", { level: 4, name: "Meetings" })).toBeInTheDocument();
++    expect(screen.getByRole("button", { name: "Meeting note" })).toBeInTheDocument();
++    const [first, second] = within(screen.getByRole("region", { name: "Meetings" })).getAllByRole("listitem");
++    expect(within(first).getByRole("button", { name: /^Dinner with the buyers meeting note by Daniel/ })).toHaveTextContent("· with Nordic");
++    expect(within(first).queryByText("Wolthers only")).toBeNull();
++    expect(within(first).queryByText("Shared with host")).toBeNull();
++    // No title: "Meeting".
++    expect(within(second).getByRole("button", { name: /^Meeting note by Daniel/ })).toBeInTheDocument();
++    expect(within(second).getByText("Wolthers only")).toBeInTheDocument();
++  });
++
++  it("opens a meeting note's reader under its own title, with who it was with", () => {
++    show({ itemId: ANCHOR, visit: DAY, initial: [DINNER], surface: "trip" });
++    fireEvent.click(row(/^Dinner with the buyers meeting note/));
++    const reader = screen.getByRole("dialog", { name: /Dinner with the buyers/ });
++    expect(within(reader).getByText("With Nordic")).toBeInTheDocument();
++    expect(within(reader).queryByText("Shared with host")).toBeNull();
++  });
++
++  it("opens a new meeting note on the meeting's writer", async () => {
++    show({ itemId: ANCHOR, visit: DAY, surface: "trip" });
++    fireEvent.click(screen.getByRole("button", { name: "Meeting note" }));
++    expect(await screen.findByRole("dialog", { name: "Meeting note: Meeting" })).toBeInTheDocument();
++    expect(await screen.findByRole("textbox", { name: "What was it?" })).toBeInTheDocument();
++  });
++});
+diff --git a/src/components/notes/VisitNotes.tsx b/src/components/notes/VisitNotes.tsx
+index 13f492e..5e97fa5 100644
+--- a/src/components/notes/VisitNotes.tsx
++++ b/src/components/notes/VisitNotes.tsx
+@@ -1,6 +1,7 @@
+ "use client";
+ 
+ import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
++import { isMeetingAnchor } from "@/lib/notes/anchor";
+ import { newNoteDraftKey, readDraft, removeDraft, subscribeDrafts } from "@/lib/notes/drafts";
+ import { docText } from "@/lib/notes/doc";
+ import { dropStoredNote, storedNotes, subscribeNoteStore, type StoredNote } from "@/lib/notes/note-store";
+@@ -9,7 +10,7 @@ import type { VisitNote } from "@/lib/notes/types";
+ import { RETRY_MS, useQueueFlusher, useWaitingParts } from "@/lib/notes/use-recording-queue";
+ import NoteReader from "./NoteReader";
+ import { WaitingNotice } from "./NoteRecordings";
+-import NoteRow from "./NoteRow";
++import NoteRow, { meetingTitle } from "./NoteRow";
+ import NoteWriter from "./NoteWriter";
+ import { TAP, TONES, type NotesSurface } from "./tone";
+ 
+@@ -67,7 +68,8 @@ function useUnsentNotes(owner: string | null, itemId: string): StoredNote[] {
+   return key !== "" && read.key === key ? read.notes : NONE;
+ }
+ 
+-// The Notes section of one company visit, on the staff calendar's visit popover and on the trip page.
++// The Notes section of one company visit, on the staff calendar's visit popover and on the trip page; and, at a
++// meeting anchor (lib/notes/anchor.ts), the Meetings section of one day on the trip page, the same in every other way.
+ // It keeps its own list, and after every change reloads it from GET /api/visit-notes, so both surfaces
+ // work the same way. A reload that fails keeps the list it has. Notes are listed as rows; a note opens on the
+ // full-screen note screen: read (every row) or written (a new note, or Edit on one you may edit). Notes and recordings kept
+@@ -83,6 +85,7 @@ export default function VisitNotes({
+   draftOwner = null,
+   visit,
+ }: {
++  /** Where the notes are written: a visit's id, or a trip's day of meeting notes (lib/notes/anchor.ts). */
+   itemId: string;
+   tripKey: string;
+   initial: VisitNote[];
+@@ -92,15 +95,16 @@ export default function VisitNotes({
+   timeZone?: string;
+   /** Staff only: the visit's day and company (fantasy_name ?? name), so a host's crop estimate can go to sys. */
+   crop?: { visitDay: string; companyName: string };
+-  /** One under the visit's own heading: 3 in the calendar's popover (under its h2), 5 on the trip page (under h4). */
+-  headingLevel?: 3 | 5;
++  /** One under the visit's own heading: 3 in the calendar's popover (under its h2), 5 on the trip page (under h4); 4 for a day's meetings (under the day's h3). */
++  headingLevel?: 3 | 4 | 5;
+   /** Whose notes and recordings are kept on this device (the server's draftOwnerOf, opaque); without it nothing is kept. */
+   draftOwner?: string | null;
+-  /** The visit, for the note screen's top bar: the company as the visit shows it, and its day and time. */
++  /** The visit, for the note screen's top bar: the company as the visit shows it, and its day and time. For meetings, "Meeting" and the day; each note shows its own title. */
+   visit: { title: string; when: string };
+ }) {
+   const tone = TONES[surface];
+-  const Heading = headingLevel === 5 ? "h5" : "h3";
++  const Heading = headingLevel === 5 ? "h5" : headingLevel === 4 ? "h4" : "h3";
++  const meetings = isMeetingAnchor(itemId);
+   const headingId = useId();
+   const [notes, setNotes] = useState(initial);
+   const [writable, setWritable] = useState(canWrite);
+@@ -248,7 +252,7 @@ export default function VisitNotes({
+   return (
+     <section aria-labelledby={headingId} className="space-y-2">
+       <Heading id={headingId} className={`text-xs font-semibold uppercase tracking-wide ${tone.dim}`}>
+-        Notes
++        {meetings ? "Meetings" : "Notes"}
+       </Heading>
+       {listed.length === 0 && !writable && <p className={`text-xs ${tone.faint}`}>No notes yet.</p>}
+       {listed.length > 0 && (
+@@ -275,7 +279,7 @@ export default function VisitNotes({
+           className={`flex w-full items-center gap-1.5 rounded-lg border border-dashed px-3 py-2 text-left text-xs font-medium ${tone.line} ${tone.dim} ${TAP}`}
+         >
+           <span aria-hidden="true" className="text-sm leading-none">+</span>
+-          {continuing ? "Continue your note" : "Add a note"}
++          {meetings ? (continuing ? "Continue your meeting note" : "Meeting note") : continuing ? "Continue your note" : "Add a note"}
+         </button>
+       )}
+       {showWriter && (
+@@ -301,7 +305,7 @@ export default function VisitNotes({
+         <NoteReader
+           // Whoever may edit a note still can't where the visit isn't writable.
+           note={writable ? reading : { ...reading, canEdit: false }}
+-          visit={visit}
++          visit={meetings ? { title: meetingTitle(reading), when: visit.when } : visit}
+           surface={surface}
+           timeZone={timeZone}
+           crop={crop}
+diff --git a/src/lib/notes/access.test.ts b/src/lib/notes/access.test.ts
+index 20428c1..9b00893 100644
+--- a/src/lib/notes/access.test.ts
++++ b/src/lib/notes/access.test.ts
+@@ -10,6 +10,7 @@ import {
+   canDeleteNote,
+   canEditNote,
+   canReadNote,
++  canWriteMeetings,
+   canWriteOnTrip,
+   readerFor,
+   type NoteReader,
+@@ -105,3 +106,35 @@ describe("readerFor", () => {
+     });
+   });
+ });
++
++describe("canReadNote: meeting notes and who they are for", () => {
++  const meeting = (o: Record<string, unknown> = {}) => ({ ...note({ company_id: "buyer" }), kind: "meeting", audience: "staff", ...o });
++
++  it("staff read every meeting note", () => {
++    expect(canReadNote(staff, meeting())).toBe(true);
++    expect(canReadNote(staff, meeting({ audience: "trip" }))).toBe(true);
++  });
++
++  it("a client on the trip reads one open to the trip, even with their own company on it", () => {
++    expect(canReadNote(client(), meeting({ audience: "trip" }))).toBe(true);
++    expect(canReadNote(client(), meeting({ audience: "trip", company_id: null }))).toBe(true);
++  });
++
++  it("Wolthers only is never a client's, nor is a meeting note on another trip", () => {
++    expect(canReadNote(client(), meeting())).toBe(false);
++    expect(canReadNote(client(), meeting({ audience: "something new" }))).toBe(false);
++    expect(canReadNote(client({ tripIds: ["t2"] }), meeting({ audience: "trip" }))).toBe(false);
++  });
++
++  it("a visit note made Wolthers only is hidden from clients too; one from before the column reads as before", () => {
++    expect(canReadNote(client(), { ...note(), audience: "staff" })).toBe(false);
++    expect(canReadNote(client(), note())).toBe(true);
++  });
++});
++
++describe("canWriteMeetings", () => {
++  it("staff only", () => {
++    expect(canWriteMeetings(staff)).toBe(true);
++    expect(canWriteMeetings(client())).toBe(false);
++  });
++});
+diff --git a/src/lib/notes/access.ts b/src/lib/notes/access.ts
+index 001f658..76a3182 100644
+--- a/src/lib/notes/access.ts
++++ b/src/lib/notes/access.ts
+@@ -8,9 +8,13 @@ export type NoteReader =
+ 
+ interface ReadFields {
+   trip_id: string | null;
+-  company_id: string;
++  company_id: string | null;
+   share_with_host: boolean;
+   author_email: string | null;
++  /** A meeting note on a trip's day, not on a visit; a row read before the column existed counts as a visit note. */
++  kind?: string | null;
++  /** "staff": Wolthers only. "trip" (and a row from before the column): everyone on the trip, as visit notes. */
++  audience?: string | null;
+ }
+ interface AuthorFields {
+   author_profile_id: string | null;
+@@ -41,11 +45,20 @@ export function isAuthor(r: NoteReader, n: AuthorFields): boolean {
+   return n.author_email !== null && normaliseEmail(n.author_email) === r.email;
+ }
+ 
++/** Only staff write meeting notes (meeting-notes-on-trips design: Daniel asked for it for himself). */
++export function canWriteMeetings(r: NoteReader): boolean {
++  return r.kind === "staff";
++}
++
+ export function canReadNote(r: NoteReader, n: ReadFields): boolean {
+   if (r.kind === "staff") return true;
+   // Every client read needs a trip they can see; a note with no trip is staff-only.
+   if (n.trip_id === null || !r.tripIds.includes(n.trip_id)) return false;
+-  if (r.companyIds.includes(n.company_id)) {
++  // Wolthers only: never a client's, whoever wrote it. Anything but "trip" counts as Wolthers only.
++  if ((n.audience ?? "trip") !== "trip") return false;
++  // A meeting's company is who it was with, not a host to keep it from: everyone on the trip reads it.
++  if (n.kind === "meeting") return true;
++  if (n.company_id !== null && r.companyIds.includes(n.company_id)) {
+     // The host, not an attendee: only what was shared with them, and their own.
+     return n.share_with_host || (n.author_email !== null && normaliseEmail(n.author_email) === r.email);
+   }
+diff --git a/src/lib/notes/anchor.test.ts b/src/lib/notes/anchor.test.ts
+new file mode 100644
+index 0000000..1131710
+--- /dev/null
++++ b/src/lib/notes/anchor.test.ts
+@@ -0,0 +1,49 @@
++import { describe, expect, it } from "vitest";
++import { isDay, isMeetingAnchor, meetingAnchor, parseAnchor } from "./anchor";
++
++const TRIP = "5b0c7e1e-2a7c-4c1e-9f1a-1c2d3e4f5a6b";
++
++describe("note anchors", () => {
++  it("a day's meeting notes on a trip", () => {
++    const a = meetingAnchor(TRIP, "2026-12-14");
++    expect(a).toBe(`meeting:${TRIP}:2026-12-14`);
++    expect(isMeetingAnchor(a)).toBe(true);
++    expect(parseAnchor(a)).toEqual({
++      kind: "meeting",
++      tripId: TRIP,
++      day: "2026-12-14",
++    });
++    expect(parseAnchor(a.toUpperCase().replace("MEETING", "meeting"))).toEqual({
++      kind: "meeting",
++      tripId: TRIP,
++      day: "2026-12-14",
++    });
++  });
++
++  it("anything else is a visit's id, as before meeting notes", () => {
++    expect(parseAnchor("i1")).toEqual({ kind: "visit", itemId: "i1" });
++    expect(parseAnchor(TRIP)).toEqual({ kind: "visit", itemId: TRIP });
++    expect(isMeetingAnchor(TRIP)).toBe(false);
++  });
++
++  it("refuses a meeting anchor with no real trip id or day, and what isn't an anchor at all", () => {
++    for (const bad of [
++      `meeting:${TRIP}:2026-02-30`,
++      `meeting:${TRIP}:14-12-2026`,
++      "meeting:t1:2026-12-14",
++      `meeting:${TRIP}`,
++      "",
++      "x".repeat(101),
++      42,
++      null,
++    ]) {
++      expect(parseAnchor(bad)).toBeNull();
++    }
++  });
++
++  it("isDay takes real calendar days only", () => {
++    expect(isDay("2028-02-29")).toBe(true);
++    expect(isDay("2027-02-29")).toBe(false);
++    expect(isDay("2027-13-01")).toBe(false);
++  });
++});
+diff --git a/src/lib/notes/anchor.ts b/src/lib/notes/anchor.ts
+new file mode 100644
+index 0000000..104ed32
+--- /dev/null
++++ b/src/lib/notes/anchor.ts
+@@ -0,0 +1,35 @@
++// Client-safe. Where a note is written: its anchor. The phone keeps a note's copies, recordings and drafts under it,
++// and sends it with every save, recording and live slice; the server works out what it means (place.ts).
++// - A company visit: the visit's plan item id, as before meeting notes.
++// - A day's meeting notes on a trip: "meeting:<trip id>:<day>", the day as YYYY-MM-DD.
++import { UUID_RE } from "./ids";
++
++export type Anchor =
++  | { kind: "visit"; itemId: string }
++  | { kind: "meeting"; tripId: string; day: string };
++
++const MEETING = /^meeting:([0-9a-f-]{36}):(\d{4}-\d{2}-\d{2})$/i;
++
++/** The anchor of one day's meeting notes on a trip. */
++export const meetingAnchor = (tripId: string, day: string): string =>
++  `meeting:${tripId}:${day}`;
++
++export const isMeetingAnchor = (anchor: string): boolean =>
++  anchor.startsWith("meeting:");
++
++/** A real calendar day, written YYYY-MM-DD. */
++export function isDay(day: string): boolean {
++  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
++  const d = new Date(`${day}T00:00:00Z`);
++  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === day;
++}
++
++/** What an anchor names, or null for anything else. Any other text is a visit's id: the plan decides whether it has one. */
++export function parseAnchor(anchor: unknown): Anchor | null {
++  if (typeof anchor !== "string" || anchor === "" || anchor.length > 100)
++    return null;
++  if (!isMeetingAnchor(anchor)) return { kind: "visit", itemId: anchor };
++  const m = MEETING.exec(anchor);
++  if (!m || !UUID_RE.test(m[1]) || !isDay(m[2])) return null;
++  return { kind: "meeting", tripId: m[1].toLowerCase(), day: m[2] };
++}
+diff --git a/src/lib/notes/load.test.ts b/src/lib/notes/load.test.ts
+index c40042f..67da9bb 100644
+--- a/src/lib/notes/load.test.ts
++++ b/src/lib/notes/load.test.ts
+@@ -6,7 +6,7 @@ vi.mock("server-only", () => ({}));
+ vi.mock("@/lib/supabase/admin", () => ({ createAdminClient: () => h.admin }));
+ vi.mock("@/lib/auth/client-access", () => ({ normaliseEmail: (e: string) => e.trim().toLowerCase(), clientAccess: vi.fn() }));
+ 
+-import { notesForItems } from "./load";
++import { meetingNotesFor, notesForItems } from "./load";
+ import type { NoteReader } from "./access";
+ 
+ const base = { company_id: "c1", trip_id: "t1", plan_item_id: "i1", visit_day: "2027-07-07", visit_title: "Visit", content: { type: "doc", content: [{ type: "paragraph" }] }, body_text: "x", template: null, author_profile_id: null };
+@@ -254,3 +254,51 @@ describe("notesForItems", () => {
+     });
+   });
+ });
++
++describe("meetingNotesFor", () => {
++  const TRIP = "5b0c7e1e-2a7c-4c1e-9f1a-1c2d3e4f5a6b";
++  const m = (id: string, o: Record<string, unknown>) => ({
++    ...base, id, kind: "meeting", trip_id: TRIP, plan_item_id: null, company_id: null, visit_title: "", share_with_host: false,
++    author_email: null, author_profile_id: "u1", author_name: "Daniel", created_at: "2027-07-07T10:00:00Z", updated_at: "2027-07-07T10:00:00Z", ...o,
++  });
++  function seedMeetings() {
++    const fake = fakeAdmin({
++      company_visit_notes: [
++        m("m1", { audience: "staff", visit_title: "Strategy", created_at: "2027-07-07T08:00:00Z" }),
++        m("m2", { audience: "trip", visit_title: "Dinner", company_id: "co1", created_at: "2027-07-07T21:00:00Z" }),
++        m("m3", { audience: "trip", visit_day: "2027-07-08" }),
++        { ...base, id: "v1", kind: "visit", audience: "trip", trip_id: TRIP, share_with_host: false, author_email: "a@x.com", author_name: "Ann", created_at: "a", updated_at: "a" },
++      ],
++      companies: [{ id: "co1", name: "Nestlé Brasil Ltda", fantasy_name: "Nestlé" }],
++      company_visit_note_photos: [],
++      company_visit_note_recordings: [],
++    });
++    h.admin = fake.client;
++    return fake;
++  }
++  const staffReader: NoteReader = { kind: "staff", profileId: "u1", name: "Daniel" };
++  const onTrip: NoteReader = { kind: "client", email: "ola@buyer.com", name: "Ola", tripIds: [TRIP], companyIds: ["co1"] };
++
++  it("keys each day's notes by its anchor, newest first, with title, company and who reads it; no visit notes", async () => {
++    seedMeetings();
++    const out = await meetingNotesFor(TRIP, staffReader);
++    expect(Object.keys(out).sort()).toEqual([`meeting:${TRIP}:2027-07-07`, `meeting:${TRIP}:2027-07-08`]);
++    const day = out[`meeting:${TRIP}:2027-07-07`];
++    expect(day.map((n) => n.id)).toEqual(["m2", "m1"]);
++    expect(day[0]).toMatchObject({ kind: "meeting", planItemId: null, companyId: "co1", shareWithHost: true, meeting: { title: "Dinner", companyId: "co1", companyName: "Nestlé" } });
++    expect(day[1]).toMatchObject({ shareWithHost: false, meeting: { title: "Strategy", companyId: null, companyName: null }, mine: true, canEdit: true });
++  });
++
++  it("a client on the trip gets only those open to the trip; one day only when asked", async () => {
++    seedMeetings();
++    const out = await meetingNotesFor(TRIP, onTrip, "2027-07-07");
++    expect(Object.keys(out)).toEqual([`meeting:${TRIP}:2027-07-07`]);
++    expect(out[`meeting:${TRIP}:2027-07-07`].map((n) => n.id)).toEqual(["m2"]);
++  });
++
++  it("visit notes say they are visit notes, with no meeting", async () => {
++    seed();
++    const out = await notesForItems(["i1"], host);
++    expect(out.i1[0]).toMatchObject({ kind: "visit", meeting: null });
++  });
++});
+diff --git a/src/lib/notes/load.ts b/src/lib/notes/load.ts
+index ca9a7f4..f33de03 100644
+--- a/src/lib/notes/load.ts
++++ b/src/lib/notes/load.ts
+@@ -3,28 +3,71 @@ import { createAdminClient } from "@/lib/supabase/admin";
+ import { canDeleteNote, canEditNote, canReadNote, isAuthor, type NoteReader } from "./access";
+ import { signPhotoUrls, thumbPathOf } from "./photos";
+ import { signAudioUrls } from "./recordings";
++import { companyDisplayName } from "@/lib/companies/display";
++import { meetingAnchor } from "./anchor";
+ import { cleanDoc, EMPTY_DOC } from "./doc";
+ import type { NotePhoto, NoteRecording, TranscriptStatus, VisitNote } from "./types";
+ 
+ type CropEstimate = NonNullable<VisitNote["cropEstimate"]>;
+ 
++const NOTE_COLUMNS =
++  "id, kind, audience, plan_item_id, company_id, trip_id, visit_day, visit_title, content, body_text, template, share_with_host, author_profile_id, author_email, author_name, created_at, updated_at, crop_estimate_id";
++
+ /** The notes on these visits that this reader may see, newest first, keyed by plan item id. */
+ export async function notesForItems(itemIds: string[], reader: NoteReader): Promise<Record<string, VisitNote[]>> {
+   if (itemIds.length === 0) return {};
+-  const admin = createAdminClient();
+-  const { data, error } = await admin
++  const { data, error } = await createAdminClient()
+     .from("company_visit_notes")
+-    .select(
+-      "id, plan_item_id, company_id, trip_id, content, body_text, template, share_with_host, author_profile_id, author_email, author_name, created_at, updated_at, crop_estimate_id",
+-    )
++    .select(NOTE_COLUMNS)
+     .in("plan_item_id", itemIds)
+     .order("created_at", { ascending: false });
+   if (error) throw new Error(`Notes read failed: ${error.message}`);
++  const out: Record<string, VisitNote[]> = {};
++  for (const { row, note } of await buildNotes((data ?? []) as Row[], reader)) {
++    if (row.plan_item_id) (out[row.plan_item_id] ??= []).push(note);
++  }
++  return out;
++}
++
++/** A trip's meeting notes (on one day, or all) that this reader may see, newest first, keyed by their day's anchor. */
++export async function meetingNotesFor(tripId: string, reader: NoteReader, day?: string): Promise<Record<string, VisitNote[]>> {
++  let query = createAdminClient().from("company_visit_notes").select(NOTE_COLUMNS).eq("trip_id", tripId).eq("kind", "meeting");
++  if (day) query = query.eq("visit_day", day);
++  const { data, error } = await query.order("created_at", { ascending: false });
++  if (error) throw new Error(`Meeting notes read failed: ${error.message}`);
++  const out: Record<string, VisitNote[]> = {};
++  for (const { row, note } of await buildNotes((data ?? []) as Row[], reader)) (out[meetingAnchor(tripId, row.visit_day)] ??= []).push(note);
++  return out;
++}
+ 
+-  const rows = (data ?? [])
++interface Row {
++  id: string;
++  kind?: string | null;
++  audience?: string | null;
++  plan_item_id: string | null;
++  company_id: string | null;
++  trip_id: string | null;
++  visit_day: string;
++  visit_title: string | null;
++  content: unknown;
++  body_text: string;
++  template: string | null;
++  share_with_host: boolean;
++  author_profile_id: string | null;
++  author_email: string | null;
++  author_name: string;
++  created_at: string;
++  updated_at: string;
++  crop_estimate_id: string | null;
++}
++
++/** The rows this reader may see, newest first, each with what the page shows of it: its photos, recordings, links. */
++async function buildNotes(data: Row[], reader: NoteReader): Promise<{ row: Row; note: VisitNote }[]> {
++  const admin = createAdminClient();
++  const rows = data
+     .filter((n) => canReadNote(reader, n))
+     .sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0));
+-  if (rows.length === 0) return {};
++  if (rows.length === 0) return [];
+ 
+   const { data: photoRows, error: photoError } = await admin
+     .from("company_visit_note_photos")
+@@ -106,19 +149,24 @@ export async function notesForItems(itemIds: string[], reader: NoteReader): Prom
+ 
+   // sys's crop estimates are internal: only staff get the one a note sent.
+   const estimates =
+-    reader.kind === "staff" ? await estimatesFor(rows.map((n) => n.crop_estimate_id).filter(Boolean)) : new Map<string, CropEstimate>();
++    reader.kind === "staff" ? await estimatesFor(rows.flatMap((n) => (n.crop_estimate_id ? [n.crop_estimate_id] : []))) : new Map<string, CropEstimate>();
++  const companies = await companyNames(rows.flatMap((n) => (n.kind === "meeting" && n.company_id ? [n.company_id] : [])));
+ 
+-  const out: Record<string, VisitNote[]> = {};
+-  for (const n of rows) {
+-    if (!n.plan_item_id) continue;
+-    (out[n.plan_item_id] ??= []).push({
++  return rows.map((n) => {
++    const meeting = n.kind === "meeting";
++    const note: VisitNote = {
+       id: n.id,
+-      planItemId: n.plan_item_id,
+-      companyId: n.company_id,
++      kind: meeting ? "meeting" : "visit",
++      planItemId: n.plan_item_id ?? null,
++      companyId: n.company_id ?? null,
++      meeting: meeting
++        ? { title: n.visit_title ?? "", companyId: n.company_id ?? null, companyName: n.company_id ? (companies.get(n.company_id) ?? null) : null }
++        : null,
+       content: cleanDoc(n.content) ?? EMPTY_DOC,
+       text: n.body_text,
+       template: n.template ?? null,
+-      shareWithHost: n.share_with_host,
++      // A meeting note's flag is who reads it: on, everyone on the trip. Its share_with_host stays false.
++      shareWithHost: meeting ? n.audience === "trip" : n.share_with_host,
+       authorName: n.author_name,
+       mine: isAuthor(reader, n),
+       canEdit: canEditNote(reader, n),
+@@ -127,10 +175,18 @@ export async function notesForItems(itemIds: string[], reader: NoteReader): Prom
+       updatedAt: n.updated_at,
+       photos: photosOf.get(n.id) ?? [],
+       recordings: recordingsOf.get(n.id) ?? [],
+-      cropEstimate: estimates.get(n.crop_estimate_id) ?? null,
+-    });
+-  }
+-  return out;
++      cropEstimate: (n.crop_estimate_id && estimates.get(n.crop_estimate_id)) || null,
++    };
++    return { row: n, note };
++  });
++}
++
++/** Companies' names as the planner shows them, by id, read in one query. */
++async function companyNames(ids: string[]): Promise<Map<string, string>> {
++  if (ids.length === 0) return new Map();
++  const { data, error } = await createAdminClient().from("companies").select("id, name, fantasy_name").in("id", [...new Set(ids)]);
++  if (error) throw new Error(`Companies read failed: ${error.message}`);
++  return new Map((data ?? []).map((c) => [c.id as string, companyDisplayName(c.name, c.fantasy_name) || (c.name as string)]));
+ }
+ 
+ /** The sys estimates these notes sent, by id, read in one query. */
+diff --git a/src/lib/notes/note-rows.ts b/src/lib/notes/note-rows.ts
+index 9ac8cff..c9cf78d 100644
+--- a/src/lib/notes/note-rows.ts
++++ b/src/lib/notes/note-rows.ts
+@@ -1,39 +1,5 @@
+ import "server-only";
+ import { createAdminClient } from "@/lib/supabase/admin";
+-import type { NoteReader } from "./access";
+-import type { NoteDoc } from "./types";
+-
+-/** Shared by the note actions and the recording actions: the insert for a new note on a visit. Returns the note's id and the updated_at it was saved with. */
+-export async function insertNoteRow(
+-  item: { id: string; trip_id: string; company_id: string; day: string; title: string },
+-  reader: NoteReader,
+-  fields: { id?: string; content: NoteDoc; text: string; template: string | null; share: boolean },
+-): Promise<{ id: string; updatedAt: string }> {
+-  // Written, not left to the column default, so the one the device is told is the one stored.
+-  const updatedAt = new Date().toISOString();
+-  const { data: created, error } = await createAdminClient()
+-    .from("company_visit_notes")
+-    .insert({
+-      ...(fields.id ? { id: fields.id } : {}),
+-      company_id: item.company_id,
+-      trip_id: item.trip_id,
+-      plan_item_id: item.id,
+-      visit_day: item.day,
+-      visit_title: item.title,
+-      content: fields.content,
+-      body_text: fields.text,
+-      template: fields.template,
+-      share_with_host: fields.share,
+-      author_profile_id: reader.kind === "staff" ? reader.profileId : null,
+-      author_email: reader.kind === "client" ? reader.email : null,
+-      author_name: reader.name,
+-      updated_at: updatedAt,
+-    })
+-    .select("id")
+-    .single();
+-  if (error || !created) throw new Error(`Note insert failed: ${error?.message ?? "no row"}`);
+-  return { id: created.id as string, updatedAt };
+-}
+ 
+ /** Whether the note has any photo or recording. */
+ export async function noteHasMedia(noteId: string): Promise<boolean> {
+diff --git a/src/lib/notes/note-store.ts b/src/lib/notes/note-store.ts
+index 10a3de4..f4557ee 100644
+--- a/src/lib/notes/note-store.ts
++++ b/src/lib/notes/note-store.ts
+@@ -6,7 +6,7 @@
+ import { cleanDoc } from "./doc";
+ import { editDraftKey, newNoteDraftKey, readDraft, removeDraft } from "./drafts";
+ import { newNoteId } from "./ids";
+-import type { NoteDoc } from "./types";
++import type { MeetingInfo, NoteDoc } from "./types";
+ 
+ export interface StoredNote {
+   owner: string; // the server's draftOwnerOf
+@@ -15,6 +15,8 @@ export interface StoredNote {
+   doc: NoteDoc;
+   template: string | null;
+   shareWithHost: boolean;
++  /** A meeting note's title and company (none on a visit note, nor on a copy kept before meeting notes). */
++  meeting?: MeetingInfo | null;
+   /** The server has no note under this id as far as this device knows. */
+   isNew: boolean;
+   /** The server's updated_at this copy is based on; null while isNew. */
+diff --git a/src/lib/notes/note-sync.ts b/src/lib/notes/note-sync.ts
+index d9b4f4a..70ef642 100644
+--- a/src/lib/notes/note-sync.ts
++++ b/src/lib/notes/note-sync.ts
+@@ -45,6 +45,7 @@ async function attemptSend(note: StoredNote, opts: SyncOptions): Promise<{ resul
+       ...(note.isNew ? { newId: note.noteId } : { noteId: note.noteId, baseUpdatedAt: note.baseUpdatedAt }),
+       content: note.doc,
+       shareWithHost: note.shareWithHost,
++      ...(note.meeting ? { meeting: { title: note.meeting.title, companyId: note.meeting.companyId } } : {}),
+       template: note.template,
+       ...(opts.expectPhotos ? { expectPhotos: true } : {}),
+       ...(opts.keepMine ? { keepMine: true } : {}),
+diff --git a/src/lib/notes/place.ts b/src/lib/notes/place.ts
+new file mode 100644
+index 0000000..965609b
+--- /dev/null
++++ b/src/lib/notes/place.ts
+@@ -0,0 +1,173 @@
++import "server-only";
++import { createAdminClient } from "@/lib/supabase/admin";
++import { canWriteMeetings, canWriteOnTrip, type NoteReader } from "./access";
++import { parseAnchor } from "./anchor";
++import { UUID_RE } from "./ids";
++import type { NoteDoc } from "./types";
++
++// Where a note is written, from its anchor (anchor.ts): a company visit, or a trip's day of meeting notes. The save,
++// the recordings, the live transcript and the list all start here, so a meeting note gets every one of them.
++
++export type NotePlace =
++  | {
++      kind: "visit";
++      itemId: string;
++      tripId: string;
++      companyId: string;
++      day: string;
++      title: string;
++    }
++  | { kind: "meeting"; tripId: string; day: string };
++
++/** Where an anchor points. Throws ITEM_NOT_FOUND (nothing there, or not an anchor) or NOT_A_COMPANY_VISIT. */
++export async function placeFor(anchor: unknown): Promise<NotePlace> {
++  const a = parseAnchor(anchor);
++  if (!a) throw new Error("ITEM_NOT_FOUND");
++  const admin = createAdminClient();
++  if (a.kind === "visit") {
++    const { data: item, error } = await admin
++      .from("trip_plan_items")
++      .select("id, trip_id, kind, company_id, day, title")
++      .eq("id", a.itemId)
++      .maybeSingle();
++    if (error) throw new Error(`Item read failed: ${error.message}`);
++    if (!item) throw new Error("ITEM_NOT_FOUND");
++    if (item.kind !== "visit" || !item.company_id)
++      throw new Error("NOT_A_COMPANY_VISIT");
++    return {
++      kind: "visit",
++      itemId: item.id,
++      tripId: item.trip_id,
++      companyId: item.company_id,
++      day: item.day,
++      title: item.title,
++    };
++  }
++  const { data: trip, error } = await admin
++    .from("trips")
++    .select("id")
++    .eq("id", a.tripId)
++    .maybeSingle();
++  if (error) throw new Error(`Trip read failed: ${error.message}`);
++  if (!trip) throw new Error("ITEM_NOT_FOUND");
++  return { kind: "meeting", tripId: a.tripId, day: a.day };
++}
++
++/** Whether this reader may write a note here: on a visit, anyone on the trip; meeting notes, staff. */
++export function canWriteAt(r: NoteReader, place: NotePlace): boolean {
++  return place.kind === "visit"
++    ? canWriteOnTrip(r, place.tripId)
++    : canWriteMeetings(r);
++}
++
++/** Whether a note on the server is one written here. */
++export function isAt(
++  note: {
++    plan_item_id: string | null;
++    trip_id: string | null;
++    kind?: string | null;
++    visit_day?: string | null;
++  },
++  place: NotePlace,
++): boolean {
++  if (place.kind === "visit") return note.plan_item_id === place.itemId;
++  return (
++    note.kind === "meeting" &&
++    note.trip_id === place.tripId &&
++    note.visit_day === place.day
++  );
++}
++
++/** The columns isAt and the access rules read, for a select. */
++export const PLACE_COLUMNS =
++  "id, kind, trip_id, plan_item_id, visit_day, author_profile_id, author_email";
++
++const MAX_TITLE = 120;
++
++/** A meeting note's title and company as sent: the title trimmed and capped, the company a UUID or none. */
++export function meetingFields(input: unknown): {
++  title: string;
++  companyId: string | null;
++} {
++  const m = (input ?? {}) as { title?: unknown; companyId?: unknown };
++  const title =
++    typeof m.title === "string"
++      ? m.title.replace(/\s+/g, " ").trim().slice(0, MAX_TITLE)
++      : "";
++  const companyId =
++    typeof m.companyId === "string" && UUID_RE.test(m.companyId)
++      ? m.companyId
++      : null;
++  return { title, companyId };
++}
++
++/** The company if sys still has it, else none: a company gone from sys never stops the note's text being saved. */
++export async function knownCompany(
++  companyId: string | null,
++): Promise<string | null> {
++  if (!companyId) return null;
++  const { data, error } = await createAdminClient()
++    .from("companies")
++    .select("id")
++    .eq("id", companyId)
++    .maybeSingle();
++  if (error) throw new Error(`Company read failed: ${error.message}`);
++  return data ? companyId : null;
++}
++
++/** The insert for a new note at this place. Returns the note's id and the updated_at it was saved with. */
++export async function insertNoteAt(
++  place: NotePlace,
++  reader: NoteReader,
++  fields: {
++    id?: string;
++    content: NoteDoc;
++    text: string;
++    template: string | null;
++    /** A visit note: share with the host. A meeting note: everyone on the trip reads it (off: Wolthers only). */
++    share: boolean;
++    /** A meeting note's title and company; ignored on a visit. */
++    meeting?: { title: string; companyId: string | null };
++  },
++): Promise<{ id: string; updatedAt: string }> {
++  // Written, not left to the column default, so the one the device is told is the one stored.
++  const updatedAt = new Date().toISOString();
++  const where =
++    place.kind === "visit"
++      ? {
++          company_id: place.companyId,
++          trip_id: place.tripId,
++          plan_item_id: place.itemId,
++          visit_day: place.day,
++          visit_title: place.title,
++          share_with_host: fields.share,
++        }
++      : {
++          kind: "meeting",
++          audience: fields.share ? "trip" : "staff",
++          company_id: fields.meeting?.companyId ?? null,
++          trip_id: place.tripId,
++          plan_item_id: null,
++          visit_day: place.day,
++          visit_title: fields.meeting?.title ?? "",
++          share_with_host: false,
++        };
++  const { data: created, error } = await createAdminClient()
++    .from("company_visit_notes")
++    .insert({
++      ...(fields.id ? { id: fields.id } : {}),
++      ...where,
++      content: fields.content,
++      body_text: fields.text,
++      template: fields.template,
++      author_profile_id: reader.kind === "staff" ? reader.profileId : null,
++      author_email: reader.kind === "client" ? reader.email : null,
++      author_name: reader.name,
++      updated_at: updatedAt,
++    })
++    .select("id")
++    .single();
++  if (error || !created)
++    throw new Error(`Note insert failed: ${error?.message ?? "no row"}`);
++  return { id: created.id as string, updatedAt };
++}
+diff --git a/src/lib/notes/types.ts b/src/lib/notes/types.ts
+index e513bd7..c70beda 100644
+--- a/src/lib/notes/types.ts
++++ b/src/lib/notes/types.ts
+@@ -35,13 +35,29 @@ export interface NoteRecording {
+   status: TranscriptStatus;
+ }
+ 
++/** What a meeting note says about itself; a visit note has none (its visit says it). */
++export interface MeetingInfo {
++  /** What the meeting was ("Dinner with the buyers"); empty for none, shown as "Meeting". */
++  title: string;
++  /** Who it was with: a company in sys, or none (a talk between ourselves). */
++  companyId: string | null;
++  /** The company's name as the planner shows it; null with no company. */
++  companyName: string | null;
++}
++
+ export interface VisitNote {
+   id: string;
++  /** A note on a company visit, or a meeting note on a trip's day (meeting-notes-on-trips design). */
++  kind: "visit" | "meeting";
+   planItemId: string | null;
+-  companyId: string;
++  /** The visited company; a meeting note's company, or null. */
++  companyId: string | null;
++  /** A meeting note's title and company; null on a visit note. */
++  meeting: MeetingInfo | null;
+   content: NoteDoc;
+   text: string;
+   template: string | null;
++  /** A visit note: shared with the host. A meeting note: open to everyone on the trip (off: Wolthers only). */
+   shareWithHost: boolean;
+   authorName: string;
+   mine: boolean;
+diff --git a/src/lib/notes/use-note-session.sync.test.tsx b/src/lib/notes/use-note-session.sync.test.tsx
+index 94071d9..f0d2a03 100644
+--- a/src/lib/notes/use-note-session.sync.test.tsx
++++ b/src/lib/notes/use-note-session.sync.test.tsx
+@@ -23,7 +23,7 @@ const CHANGED = "This note was changed on another device.";
+ const stamp = (n: number) => `2026-12-10T10:00:0${n}.000Z`;
+ const doc = (text: string): NoteDoc => ({ type: "doc", content: [{ type: "paragraph", content: text ? [{ type: "text", text }] : [] }] });
+ const server = (id = A, o: Partial<VisitNote> = {}): VisitNote => ({
+-  id, planItemId: "i1", companyId: "c1", content: doc("server"), text: "server", template: null, shareWithHost: false,
++  id, kind: "visit", meeting: null, planItemId: "i1", companyId: "c1", content: doc("server"), text: "server", template: null, shareWithHost: false,
+   authorName: "Ann", mine: true, canEdit: true, canDelete: true, createdAt: "2026-12-01T10:00:00Z", updatedAt: stamp(0),
+   photos: [], recordings: [], cropEstimate: null, ...o,
+ });
+diff --git a/src/lib/notes/use-note-session.test.tsx b/src/lib/notes/use-note-session.test.tsx
+index 0bc0cef..02e6452 100644
+--- a/src/lib/notes/use-note-session.test.tsx
++++ b/src/lib/notes/use-note-session.test.tsx
+@@ -44,7 +44,7 @@ const NOTE_ID = "11111111-1111-4111-8111-111111111111";
+ const OTHER_ID = "22222222-2222-4222-8222-222222222222";
+ const doc = (text: string): NoteDoc => ({ type: "doc", content: [{ type: "paragraph", content: text ? [{ type: "text", text }] : [] }] });
+ const server = (o: Partial<VisitNote> = {}): VisitNote => ({
+-  id: NOTE_ID, planItemId: "i1", companyId: "c1", content: doc("server"), text: "server", template: "visit", shareWithHost: true,
++  id: NOTE_ID, kind: "visit", meeting: null, planItemId: "i1", companyId: "c1", content: doc("server"), text: "server", template: "visit", shareWithHost: true,
+   authorName: "Ann", mine: true, canEdit: true, canDelete: true, createdAt: "2026-12-01T10:00:00Z", updatedAt: "2026-12-10T10:00:00Z",
+   photos: [], recordings: [], cropEstimate: null, ...o,
+ });
+diff --git a/src/lib/notes/use-note-session.ts b/src/lib/notes/use-note-session.ts
+index 293123c..f8a9512 100644
+--- a/src/lib/notes/use-note-session.ts
++++ b/src/lib/notes/use-note-session.ts
+@@ -4,11 +4,12 @@
+ // device has refused to keep, the hook holds the note itself and sends it with sendNote; it is then never "on the
+ // device", and a send that fails says "not kept".
+ import { useCallback, useEffect, useRef, useState } from "react";
++import { isMeetingAnchor } from "./anchor";
+ import { EMPTY_DOC } from "./doc";
+ import { newNoteId } from "./ids";
+ import { adoptDraft, dropStoredNote, keepNote, storedNote, storedNotes, type StoredNote } from "./note-store";
+ import { holdNote, loadTheirs as dropTheirs, sendNote, OPEN_WAIT_MS, settledSends, SYNC_DELAY_MS, syncNote, type SyncOptions, type SyncOutcome } from "./note-sync";
+-import type { NoteDoc, VisitNote } from "./types";
++import type { MeetingInfo, NoteDoc, VisitNote } from "./types";
+ import { RETRY_MS } from "./use-recording-queue";
+ 
+ export type SaveStatus = "idle" | "saving" | "saved" | "on-device" | "not-kept" | "empty" | "conflict" | "refused";
+@@ -40,6 +41,8 @@ interface Live {
+   doc: NoteDoc;
+   template: string | null;
+   shareWithHost: boolean;
++  /** A meeting note's title and company; null on a visit note. */
++  meeting: MeetingInfo | null;
+   /** The device is keeping the note (an owner, and the last keep worked). */
+   kept: boolean;
+   /** Counts changes, so a send can tell that typing arrived while it was out. */
+@@ -51,6 +54,13 @@ interface Live {
+   changedAt: number;
+ }
+ 
++/** A new meeting note: no title and no company yet. */
++export const NO_MEETING_INFO: MeetingInfo = { title: "", companyId: null, companyName: null };
++
++/** What the note says of its meeting: the server's, or, for a new note at a meeting anchor, nothing yet. */
++const meetingOf = (anchor: string, note: VisitNote | null): MeetingInfo | null =>
++  note?.meeting ?? (isMeetingAnchor(anchor) ? NO_MEETING_INFO : null);
++
+ export function useNoteSession({ owner, itemId, note, hasMedia }: Args) {
+   const live = useRef<Live | null>(null);
+   if (live.current === null) {
+@@ -61,6 +71,7 @@ export function useNoteSession({ owner, itemId, note, hasMedia }: Args) {
+       doc: note?.content ?? EMPTY_DOC,
+       template: note?.template ?? null,
+       shareWithHost: note?.shareWithHost ?? false,
++      meeting: meetingOf(itemId, note),
+       kept: owner !== null,
+       version: 0,
+       serverVersion: 0,
+@@ -78,6 +89,7 @@ export function useNoteSession({ owner, itemId, note, hasMedia }: Args) {
+   const [doc, setDocState] = useState<NoteDoc>(live.current.doc);
+   const [template, setTemplateState] = useState<string | null>(live.current.template);
+   const [shareWithHost, setShareState] = useState(live.current.shareWithHost);
++  const [meeting, setMeetingState] = useState<MeetingInfo | null>(live.current.meeting);
+   const [status, setStatus] = useState<SaveStatus>("idle");
+   const [message, setMessage] = useState<string | null>(null);
+   const [onServer, setOnServer] = useState(note !== null);
+@@ -119,6 +131,7 @@ export function useNoteSession({ owner, itemId, note, hasMedia }: Args) {
+     setDocState(l.doc);
+     setTemplateState(l.template);
+     setShareState(l.shareWithHost);
++    setMeetingState(l.meeting);
+     setOnServer(!l.isNew);
+   }, []);
+ 
+@@ -151,6 +164,7 @@ export function useNoteSession({ owner, itemId, note, hasMedia }: Args) {
+       doc: server?.content ?? EMPTY_DOC,
+       template: server?.template ?? null,
+       shareWithHost: server?.shareWithHost ?? false,
++      meeting: meetingOf(itemId, server),
+       kept: owner !== null,
+     });
+     void (async () => {
+@@ -189,7 +203,7 @@ export function useNoteSession({ owner, itemId, note, hasMedia }: Args) {
+           const newer = !!kept && !!server && !!kept.baseUpdatedAt && Date.parse(kept.baseUpdatedAt) > Date.parse(server.updatedAt);
+           if (kept && (kept.dirty || newer)) {
+             dirty = kept.dirty;
+-            next = { ...next, noteId: kept.noteId, isNew: kept.isNew, baseUpdatedAt: kept.baseUpdatedAt, doc: kept.doc, template: kept.template, shareWithHost: kept.shareWithHost };
++            next = { ...next, noteId: kept.noteId, isNew: kept.isNew, baseUpdatedAt: kept.baseUpdatedAt, doc: kept.doc, template: kept.template, shareWithHost: kept.shareWithHost, meeting: kept.meeting ?? next.meeting };
+           }
+         } catch {
+           // The device can't be read: the server's version is shown.
+@@ -239,7 +253,7 @@ export function useNoteSession({ owner, itemId, note, hasMedia }: Args) {
+       // Built when it is its turn, so a keep that waited still writes the newest text on the newest base.
+       const ver = l.version;
+       const copy: StoredNote = {
+-        owner: who, itemId: item, noteId: l.noteId, doc: l.doc, template: l.template, shareWithHost: l.shareWithHost,
++        owner: who, itemId: item, noteId: l.noteId, doc: l.doc, template: l.template, shareWithHost: l.shareWithHost, meeting: l.meeting,
+         isNew: l.isNew, baseUpdatedAt: l.baseUpdatedAt, dirty: true, changedAt: l.changedAt,
+       };
+       return keepNote(copy).then((ok) => {
+@@ -350,7 +364,7 @@ export function useNoteSession({ owner, itemId, note, hasMedia }: Args) {
+         ownSettled.current += 1;
+       } else {
+         const sent: StoredNote = {
+-          owner: who ?? "", itemId: item, noteId: l.noteId, doc: l.doc, template: l.template, shareWithHost: l.shareWithHost,
++          owner: who ?? "", itemId: item, noteId: l.noteId, doc: l.doc, template: l.template, shareWithHost: l.shareWithHost, meeting: l.meeting,
+           isNew: l.isNew, baseUpdatedAt: l.baseUpdatedAt, dirty: true, changedAt: l.changedAt,
+         };
+         const { result, next } = await sendNote(sent, { hasMedia: media, ...opts });
+@@ -398,7 +412,7 @@ export function useNoteSession({ owner, itemId, note, hasMedia }: Args) {
+ 
+   /** One change: shown, kept on the device now, and sent after the wait. */
+   const change = useCallback(
+-    (patch: Partial<Pick<Live, "doc" | "template" | "shareWithHost">>) => {
++    (patch: Partial<Pick<Live, "doc" | "template" | "shareWithHost" | "meeting">>) => {
+       const l = live.current!;
+       Object.assign(l, patch);
+       halted.current = false;
+@@ -421,6 +435,12 @@ export function useNoteSession({ owner, itemId, note, hasMedia }: Args) {
+   const setDoc = useCallback((next: NoteDoc) => { if (!readyRef.current) return; setDocState(next); change({ doc: next }); }, [change]);
+   const setTemplate = useCallback((id: string | null) => { if (!readyRef.current) return; setTemplateState(id); change({ template: id }); }, [change]);
+   const setShareWithHost = useCallback((on: boolean) => { if (!readyRef.current) return; setShareState(on); change({ shareWithHost: on }); }, [change]);
++  // A meeting note's title and company. Nothing on a visit note, which has none.
++  const setMeeting = useCallback((next: MeetingInfo) => {
++    if (!readyRef.current || live.current!.meeting === null) return;
++    setMeetingState(next);
++    change({ meeting: next });
++  }, [change]);
+ 
+   const flush = useCallback(
+     (opts?: { expectPhotos?: boolean }) => {
+@@ -470,7 +490,7 @@ export function useNoteSession({ owner, itemId, note, hasMedia }: Args) {
+       // The caller reloads the list; until the new version arrives, the one the page already had is shown.
+       Object.assign(l, {
+         noteId: server.id, isNew: false, baseUpdatedAt: server.updatedAt, doc: server.content, template: server.template, shareWithHost: server.shareWithHost,
+-        kept: who !== null, version: l.version + 1,
++        meeting: server.meeting ?? l.meeting, kept: who !== null, version: l.version + 1,
+       });
+       // What is on screen is the server's now, and the device holds no copy.
+       l.serverVersion = l.version;
+@@ -490,7 +510,7 @@ export function useNoteSession({ owner, itemId, note, hasMedia }: Args) {
+     if (!server || awaitingTheirs.current === null || awaitingTheirs.current.stamp === server.updatedAt) return;
+     awaitingTheirs.current = null;
+     const l = live.current!;
+-    Object.assign(l, { baseUpdatedAt: server.updatedAt, doc: server.content, template: server.template, shareWithHost: server.shareWithHost });
++    Object.assign(l, { baseUpdatedAt: server.updatedAt, doc: server.content, template: server.template, shareWithHost: server.shareWithHost, meeting: server.meeting ?? l.meeting });
+     showLive(l);
+   }, [serverStamp, showLive]);
+ 
+@@ -509,5 +529,5 @@ export function useNoteSession({ owner, itemId, note, hasMedia }: Args) {
+     };
+   }, [waiting, send]);
+ 
+-  return { ready, noteId, doc, setDoc, template, setTemplate, shareWithHost, setShareWithHost, status, message, onServer, flush, keepMine, loadTheirs, keepAsIs, halt };
++  return { ready, noteId, doc, setDoc, template, setTemplate, shareWithHost, setShareWithHost, meeting, setMeeting, status, message, onServer, flush, keepMine, loadTheirs, keepAsIs, halt };
+ }
+diff --git a/supabase/migrations/20261214_meeting_notes.sql b/supabase/migrations/20261214_meeting_notes.sql
+new file mode 100644
+index 0000000..6362144
+--- /dev/null
++++ b/supabase/migrations/20261214_meeting_notes.sql
+@@ -0,0 +1,31 @@
++-- Meeting notes on a trip, not on a visit (spec: docs/superpowers/specs/2026-12-14-meeting-notes-on-trips-design.md, "Data").
++-- Daniel pastes this BEFORE the code ships: the new code reads the new columns. Safe to run twice.
++-- Safe with the code that runs now: it writes only visit notes, which keep their company and default to kind 'visit'
++-- and audience 'trip' (everyone on the trip, as today).
++
++begin;
++
++alter table public.company_visit_notes add column if not exists kind text not null default 'visit';
++alter table public.company_visit_notes add column if not exists audience text not null default 'trip';
++alter table public.company_visit_notes alter column company_id drop not null;
++
++alter table public.company_visit_notes drop constraint if exists company_visit_notes_kind;
++alter table public.company_visit_notes add constraint company_visit_notes_kind check (kind in ('visit', 'meeting'));
++
++alter table public.company_visit_notes drop constraint if exists company_visit_notes_audience;
++alter table public.company_visit_notes add constraint company_visit_notes_audience check (audience in ('trip', 'staff'));
++
++-- Only a meeting note may have no company.
++alter table public.company_visit_notes drop constraint if exists company_visit_notes_visit_company;
++alter table public.company_visit_notes add constraint company_visit_notes_visit_company check (kind = 'meeting' or company_id is not null);
++
++create index if not exists company_visit_notes_trip_meetings_idx
++  on public.company_visit_notes (trip_id, visit_day)
++  where kind = 'meeting';
++
++commit;
++
++notify pgrst, 'reload schema';
++
++-- Check afterwards: two new columns, and every existing note a visit note open to the trip.
++-- select kind, audience, count(*) from public.company_visit_notes group by 1, 2;
+-- 
+2.43.0
+
