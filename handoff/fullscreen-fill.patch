@@ -1,0 +1,574 @@
+From 2b94cb418249e821ad5c38cc2d5fe29e65659fcc Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 19:26:05 +0000
+Subject: [PATCH] feat(notes): full screen from the note's top bar, and the
+ writing box runs to the bottom
+
+A button before the actions puts the whole page in the browser's full screen
+(the Fullscreen API, with Safari's webkit names) and back. It follows the
+browser's own Escape, leaves full screen when the note closes if the note
+started it, and is not shown where the browser can't (iPhone Safari).
+
+The writer's page column is now at least as tall as the body and a column,
+and the editor (and the plain box shown while it loads) grows into it, never
+under half the screen. The reader is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01SZG4PdEbVfQQngnTkZQRNo
+---
+ src/components/notes/LazyNoteEditor.test.tsx |   9 ++
+ src/components/notes/LazyNoteEditor.tsx      |   8 +-
+ src/components/notes/NoteEditor.test.tsx     |  14 ++
+ src/components/notes/NoteEditor.tsx          |  13 +-
+ src/components/notes/NoteScreen.test.tsx     | 132 +++++++++++++++++++
+ src/components/notes/NoteScreen.tsx          |  51 ++++++-
+ src/components/notes/NoteWriter.test.tsx     |  12 ++
+ src/components/notes/NoteWriter.tsx          |   3 +-
+ src/components/notes/tone.ts                 |   3 +
+ src/components/notes/useFullscreen.ts        |  87 ++++++++++++
+ 10 files changed, 315 insertions(+), 17 deletions(-)
+ create mode 100644 src/components/notes/useFullscreen.ts
+
+diff --git a/src/components/notes/LazyNoteEditor.test.tsx b/src/components/notes/LazyNoteEditor.test.tsx
+index fd0f40d..6e12efe 100644
+--- a/src/components/notes/LazyNoteEditor.test.tsx
++++ b/src/components/notes/LazyNoteEditor.test.tsx
+@@ -65,6 +65,15 @@ describe("LazyNoteEditor", () => {
+     expect(screen.getByText("Write your note…")).toBeInTheDocument();
+   });
+ 
++  it("with fill, the box shown while the editor loads grows to the bottom like the editor will", async () => {
++    const LazyNoteEditor = await load();
++    render(<LazyNoteEditor value={doc(p("Draft"))} onChange={vi.fn()} editable surface="calendar" fill />);
++    const text = screen.getByText("Draft");
++    expect(text.className).toMatch(/(^|\s)flex-1(\s|$)/);
++    expect(text.className).not.toContain("min-h-[50dvh]");
++    expect(text.parentElement?.className).toContain("flex min-h-[50dvh] flex-1 flex-col");
++  });
++
+   it("keeps showing a note's text when the editor can't load, with no error", async () => {
+     const LazyNoteEditor = await load(true);
+     const err = vi.spyOn(console, "error");
+diff --git a/src/components/notes/LazyNoteEditor.tsx b/src/components/notes/LazyNoteEditor.tsx
+index cedad8a..636ec47 100644
+--- a/src/components/notes/LazyNoteEditor.tsx
++++ b/src/components/notes/LazyNoteEditor.tsx
+@@ -4,7 +4,7 @@ import dynamic from "next/dynamic";
+ import { createContext, useContext, type ComponentProps } from "react";
+ import { docText } from "@/lib/notes/doc";
+ import type NoteEditor from "./NoteEditor";
+-import { NO_ZOOM, TONES } from "./tone";
++import { FILL, NO_ZOOM, TONES } from "./tone";
+ 
+ type EditorProps = ComponentProps<typeof NoteEditor>;
+ 
+@@ -18,12 +18,12 @@ const Waiting = createContext<EditorProps | null>(null);
+ const BAR = "flex min-h-10 items-center border-b px-3 text-xs [@media(hover:none)]:min-h-13";
+ 
+ /** A note as plain text. In the composer, a box where the toolbar's bar says why it can't be typed in yet. */
+-function PlainNote({ value, editable, placeholder = "", surface = "calendar", failed }: EditorProps & { failed: boolean }) {
++function PlainNote({ value, editable, placeholder = "", surface = "calendar", fill = false, failed }: EditorProps & { failed: boolean }) {
+   const tone = TONES[surface];
+   const text = docText(value);
+   if (!editable) return <p className={`whitespace-pre-wrap break-words text-sm leading-relaxed ${tone.ink2}`}>{text}</p>;
+   return (
+-    <div className={`rounded-lg border ${tone.field}`}>
++    <div className={`rounded-lg border ${tone.field} ${fill ? FILL : ""}`}>
+       {failed ? (
+         <p role="alert" className={`${BAR} ${tone.line} ${tone.error}`}>
+           The editor didn&apos;t load. No signal? Reload the page to write.
+@@ -33,7 +33,7 @@ function PlainNote({ value, editable, placeholder = "", surface = "calendar", fa
+           Loading the editor…
+         </p>
+       )}
+-      <p className={`min-h-[50dvh] whitespace-pre-wrap break-words px-3 py-2 text-sm leading-relaxed ${text ? tone.ink : tone.faint} ${NO_ZOOM}`}>
++      <p className={`${fill ? "flex-1" : "min-h-[50dvh]"} whitespace-pre-wrap break-words px-3 py-2 text-sm leading-relaxed ${text ? tone.ink : tone.faint} ${NO_ZOOM}`}>
+         {text || placeholder}
+       </p>
+     </div>
+diff --git a/src/components/notes/NoteEditor.test.tsx b/src/components/notes/NoteEditor.test.tsx
+index 5e06c16..23b32d5 100644
+--- a/src/components/notes/NoteEditor.test.tsx
++++ b/src/components/notes/NoteEditor.test.tsx
+@@ -59,6 +59,20 @@ describe("NoteEditor", () => {
+     expect(box().className).toContain("[@media(hover:none)]:text-base");
+   });
+ 
++  it("is half the screen tall by default, and with fill grows to the bottom of the page column (never under half)", () => {
++    const { unmount } = render(<NoteEditor editable value={EMPTY_DOC} onChange={vi.fn()} />);
++    expect(box().className).toContain("min-h-[50dvh]");
++    expect(box().className).not.toMatch(/(^|\s)flex-1(\s|$)/);
++    unmount();
++    render(<NoteEditor editable value={EMPTY_DOC} onChange={vi.fn()} fill />);
++    const root = screen.getByRole("toolbar", { name: "Formatting" }).parentElement as HTMLElement;
++    expect(root.className).toContain("flex min-h-[50dvh] flex-1 flex-col");
++    // The text area takes all of the box under the toolbar, so a tap anywhere in it lands in the note.
++    expect(box().className).toMatch(/(^|\s)flex-1(\s|$)/);
++    expect(box().className).not.toContain("min-h-[50dvh]");
++    expect(box().parentElement?.className).toContain("flex flex-1 flex-col");
++  });
++
+   it("presses Bold and Italic, and keeps the editor focused while doing it", () => {
+     render(<NoteEditor editable value={EMPTY_DOC} onChange={vi.fn()} />);
+     const bold = screen.getByRole("button", { name: "Bold" });
+diff --git a/src/components/notes/NoteEditor.tsx b/src/components/notes/NoteEditor.tsx
+index 66063e7..0644450 100644
+--- a/src/components/notes/NoteEditor.tsx
++++ b/src/components/notes/NoteEditor.tsx
+@@ -11,7 +11,7 @@ import Highlight from "@tiptap/extension-highlight";
+ import Placeholder from "@tiptap/extension-placeholder";
+ import type { NoteDoc } from "@/lib/notes/types";
+ import { SectionFold, setFoldNoteId, unfoldBlock } from "./section-fold";
+-import { NO_ZOOM, TAP, TONES, type NotesSurface } from "./tone";
++import { FILL, NO_ZOOM, TAP, TONES, type NotesSurface } from "./tone";
+ 
+ // The one editor for notes: writing them, and showing them read-only (so nothing is rendered from raw HTML).
+ // The schema is the whole paste filter: StarterKit's extras are switched off, so pasted quotes, code, links,
+@@ -139,6 +139,7 @@ export default function NoteEditor({
+   handleRef,
+   onCursor,
+   noteId = null,
++  fill = false,
+ }: {
+   value: NoteDoc;
+   onChange?: (doc: NoteDoc) => void;
+@@ -153,6 +154,8 @@ export default function NoteEditor({
+   onCursor?: (block: number | null) => void;
+   /** The note's id: sections can be folded, and what is folded is remembered on this device under it. It may change while the editor lives (a new note's id is settled by the server); the editor is not made again. */
+   noteId?: string | null;
++  /** On the note screen: the box grows to the bottom of the page column (at least half the screen), and a tap anywhere in it lands in the text. */
++  fill?: boolean;
+ }) {
+   const tone = TONES[surface];
+   // What the editor last showed or reported; a value that differs came from outside (a template) and is loaded.
+@@ -172,11 +175,11 @@ export default function NoteEditor({
+     (): { attributes: Record<string, string> } => ({
+       attributes: editable
+         ? // Writing happens on the note screen: half of it to write in, and a tap anywhere there lands in the text.
+-          { "aria-label": label, "aria-multiline": "true", class: `${BODY} ${tone.ink} ${tone.highlight} ${tone.placeholder} ${NO_ZOOM} min-h-[50dvh] px-3 py-2` }
++          { "aria-label": label, "aria-multiline": "true", class: `${BODY} ${tone.ink} ${tone.highlight} ${tone.placeholder} ${NO_ZOOM} ${fill ? "flex-1" : "min-h-[50dvh]"} px-3 py-2` }
+         : // Read-only: a note, not a text field.
+           { role: "none", class: `${BODY} ${tone.ink2} ${tone.highlight}` },
+     }),
+-    [editable, label, tone],
++    [editable, label, tone, fill],
+   );
+ 
+   const editor = useEditor(
+@@ -274,7 +277,7 @@ export default function NoteEditor({
+   if (!editable) return <EditorContent editor={editor} />;
+ 
+   return (
+-    <div className={`rounded-lg border ${tone.field} ${tone.focus}`}>
++    <div className={`rounded-lg border ${tone.field} ${tone.focus} ${fill ? FILL : ""}`}>
+       <div role="toolbar" aria-label="Formatting" className={`sticky z-10 flex flex-nowrap gap-0.5 overflow-x-auto rounded-t-lg border-b px-1 py-1 [scrollbar-width:none] ${tone.line} ${tone.stick}`}>
+         {BUTTONS.map((b) => (
+           <button
+@@ -294,7 +297,7 @@ export default function NoteEditor({
+           </button>
+         ))}
+       </div>
+-      <EditorContent editor={editor} />
++      <EditorContent editor={editor} className={fill ? "flex flex-1 flex-col" : undefined} />
+     </div>
+   );
+ }
+diff --git a/src/components/notes/NoteScreen.test.tsx b/src/components/notes/NoteScreen.test.tsx
+index 8ff0dea..aaa97ca 100644
+--- a/src/components/notes/NoteScreen.test.tsx
++++ b/src/components/notes/NoteScreen.test.tsx
+@@ -226,4 +226,136 @@ describe("NoteScreen", () => {
+     expect(dialog.style.paddingTop).toBe("120px");
+     expect(footer.style.marginBottom).toBe("180px");
+   });
++
++  it("fill: the page column is as tall as the body and lays its children in a column; not without it", () => {
++    const { unmount } = render(<Screen wide />);
++    let page = screen.getByText("The note").parentElement as HTMLElement;
++    expect(page.className).not.toContain("flex-col");
++    expect((page.parentElement as HTMLElement).className).not.toContain("min-h-full");
++    unmount();
++    render(<Screen wide fill />);
++    page = screen.getByText("The note").parentElement as HTMLElement;
++    expect(page.className).toContain("flex flex-col");
++    expect(page.className).toContain("space-y-3");
++    expect((page.parentElement as HTMLElement).className).toContain("min-h-full");
++  });
++});
++
++type Stub = { request: ReturnType<typeof vi.fn>; exit: ReturnType<typeof vi.fn>; restore: () => void };
++
++/** The Fullscreen API, as Chrome has it, or with Safari's old webkit names; `refuse` makes the request fail. */
++function stubFullscreen({ webkit = false, refuse = false } = {}): Stub {
++  let element: Element | null = null;
++  const root = document.documentElement;
++  const name = (plain: string, prefixed: string) => (webkit ? prefixed : plain);
++  const change = () => document.dispatchEvent(new Event(name("fullscreenchange", "webkitfullscreenchange")));
++  const request = vi.fn(() => {
++    if (refuse) return Promise.reject(new TypeError("Permissions check failed"));
++    element = root;
++    change();
++    return Promise.resolve();
++  });
++  const exit = vi.fn(() => {
++    element = null;
++    change();
++    return Promise.resolve();
++  });
++  const set: [object, string][] = [
++    [document, name("fullscreenEnabled", "webkitFullscreenEnabled")],
++    [document, name("fullscreenElement", "webkitFullscreenElement")],
++    [document, name("exitFullscreen", "webkitExitFullscreen")],
++    [root, name("requestFullscreen", "webkitRequestFullscreen")],
++  ];
++  Object.defineProperty(document, set[0][1], { value: true, configurable: true });
++  Object.defineProperty(document, set[1][1], { get: () => element, configurable: true });
++  Object.defineProperty(document, set[2][1], { value: exit, configurable: true });
++  Object.defineProperty(root, set[3][1], { value: request, configurable: true });
++  return {
++    request,
++    exit,
++    restore: () => {
++      for (const [target, key] of set) delete (target as Record<string, unknown>)[key];
++    },
++  };
++}
++
++describe("NoteScreen full screen", () => {
++  let stub: Stub | null = null;
++  afterEach(() => {
++    stub?.restore();
++    stub = null;
++  });
++
++  it("shows no Full screen button where the browser can't (iPhone Safari)", () => {
++    render(<Screen />);
++    expect(screen.queryByRole("button", { name: "Full screen" })).toBeNull();
++    expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
++  });
++
++  it("puts the whole page in full screen and back, from a button in the top bar before the actions", async () => {
++    stub = stubFullscreen();
++    render(<Screen />);
++    const go = screen.getByRole("button", { name: "Full screen" });
++    expect(go).toHaveAttribute("aria-pressed", "false");
++    expect(go.className).toContain("[@media(hover:none)]:min-h-11");
++    // In the top bar, just before Save: the writer's and the reader's screens both get it.
++    expect(go.nextElementSibling).toBe(screen.getByRole("button", { name: "Save" }));
++    await act(async () => fireEvent.click(go));
++    // The page, not the dialog: menus and the photo viewer are portaled onto the body and must still show.
++    expect(stub.request).toHaveBeenCalledTimes(1);
++    expect(stub.request.mock.contexts[0]).toBe(document.documentElement);
++    const leave = screen.getByRole("button", { name: "Leave full screen" });
++    expect(leave).toHaveAttribute("aria-pressed", "true");
++    await act(async () => fireEvent.click(leave));
++    expect(stub.exit).toHaveBeenCalledTimes(1);
++    expect(screen.getByRole("button", { name: "Full screen" })).toHaveAttribute("aria-pressed", "false");
++  });
++
++  it("follows the browser: Escape out of full screen sets the button back", async () => {
++    stub = stubFullscreen();
++    render(<Screen />);
++    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Full screen" })));
++    expect(screen.getByRole("button", { name: "Leave full screen" })).toBeInTheDocument();
++    // The browser leaves full screen itself (its own Escape); the note stays open.
++    await act(async () => void (document.exitFullscreen as () => Promise<void>)());
++    expect(screen.getByRole("button", { name: "Full screen" })).toBeInTheDocument();
++    expect(screen.getByRole("dialog", { name: "Note on Cooxupé" })).toBeInTheDocument();
++  });
++
++  it("leaves full screen when the note closes, if the note put the page there", async () => {
++    stub = stubFullscreen();
++    const { unmount } = render(<Screen />);
++    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Full screen" })));
++    stub.exit.mockClear();
++    unmount();
++    expect(stub.exit).toHaveBeenCalledTimes(1);
++  });
++
++  it("leaves alone a full screen the note didn't start", async () => {
++    stub = stubFullscreen();
++    await act(async () => void (document.documentElement.requestFullscreen as () => Promise<void>)());
++    const { unmount } = render(<Screen />);
++    expect(screen.getByRole("button", { name: "Leave full screen" })).toBeInTheDocument();
++    unmount();
++    expect(stub.exit).not.toHaveBeenCalled();
++  });
++
++  it("stays as it was, with no error, when the browser refuses", async () => {
++    stub = stubFullscreen({ refuse: true });
++    const { unmount } = render(<Screen />);
++    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Full screen" })));
++    expect(stub.request).toHaveBeenCalledTimes(1);
++    expect(screen.getByRole("button", { name: "Full screen" })).toHaveAttribute("aria-pressed", "false");
++    unmount();
++    expect(stub.exit).not.toHaveBeenCalled();
++  });
++
++  it("works with Safari's webkit names", async () => {
++    stub = stubFullscreen({ webkit: true });
++    render(<Screen />);
++    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Full screen" })));
++    expect(stub.request).toHaveBeenCalledTimes(1);
++    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Leave full screen" })));
++    expect(stub.exit).toHaveBeenCalledTimes(1);
++  });
+ });
+diff --git a/src/components/notes/NoteScreen.tsx b/src/components/notes/NoteScreen.tsx
+index c0c9774..0fb56a5 100644
+--- a/src/components/notes/NoteScreen.tsx
++++ b/src/components/notes/NoteScreen.tsx
+@@ -3,6 +3,7 @@
+ import { useEffect, useRef, useState, type ReactNode } from "react";
+ import { createPortal } from "react-dom";
+ import { TAP, TONES, type NotesSurface } from "./tone";
++import { useFullscreen } from "./useFullscreen";
+ 
+ /**
+  * Where the on-screen keyboard leaves the page: how far iOS has scrolled the page up under it (top), and how much
+@@ -30,10 +31,28 @@ function useKeyboard(): { top: number; inset: number } {
+   return box;
+ }
+ 
+-// A note being written or read, over the whole screen on every device: a top bar (Close, the visit, the writer's
+-// actions), an optional band under it, a body that scrolls with one centred column (and, from 900 px, a side column
+-// left of it), and a bottom bar that sits on the keyboard when it is up. On the page body, above every sheet and
+-// panel. The page behind doesn't scroll; focus comes in and goes back to the opener.
++/** Four corners pointing out (go full screen), or in (leave it). */
++function FullscreenIcon({ on }: { on: boolean }) {
++  return (
++    <svg
++      aria-hidden="true"
++      viewBox="0 0 20 20"
++      fill="none"
++      stroke="currentColor"
++      strokeWidth="1.75"
++      strokeLinecap="round"
++      strokeLinejoin="round"
++      className="h-4 w-4"
++    >
++      {on ? <path d="M7 3v4H3M13 3v4h4M7 17v-4H3M13 17v-4h4" /> : <path d="M3 7V3h4M17 7V3h-4M3 13v4h4M17 13v4h-4" />}
++    </svg>
++  );
++}
++
++// A note being written or read, over the whole screen on every device: a top bar (Close, the visit, full screen where
++// the browser allows it, the writer's actions), an optional band under it, a body that scrolls with one centred column
++// (and, from 900 px, a side column left of it), and a bottom bar that sits on the keyboard when it is up. On the page
++// body, above every sheet and panel. The page behind doesn't scroll; focus comes in and goes back to the opener.
+ export default function NoteScreen({
+   label,
+   title,
+@@ -50,6 +69,7 @@ export default function NoteScreen({
+   aside,
+   overlay,
+   wide = false,
++  fill = false,
+   children,
+ }: {
+   label: string;
+@@ -83,11 +103,14 @@ export default function NoteScreen({
+   overlay?: ReactNode;
+   /** The page column is up to 860 px (not max-w-3xl), and the body is laid out for `side`. */
+   wide?: boolean;
++  /** The page column is at least as tall as the body and lays its children in a column, so one with flex-1 (the writing box) reaches the bottom. */
++  fill?: boolean;
+   children: ReactNode;
+ }) {
+   const tone = TONES[surface];
+   const dialog = useRef<HTMLDivElement>(null);
+   const keyboard = useKeyboard();
++  const full = useFullscreen();
+   // The bars and the body share one width, so the page lines up under the top bar.
+   const span = wide ? "max-w-[1092px]" : "max-w-3xl";
+   const close = useRef({ onClose, closeDisabled });
+@@ -152,7 +175,21 @@ export default function NoteScreen({
+               {status}
+             </div>
+           )}
+-          <div className="flex flex-none items-center gap-2">{actions}</div>
++          <div className="flex flex-none items-center gap-2">
++            {full.supported && (
++              <button
++                type="button"
++                aria-label={full.on ? "Leave full screen" : "Full screen"}
++                aria-pressed={full.on}
++                title={full.on ? "Leave full screen" : "Full screen"}
++                onClick={full.toggle}
++                className={`inline-flex items-center justify-center rounded-md px-2 py-1.5 ${tone.ink2} ${TAP} [@media(hover:none)]:min-w-11`}
++              >
++                <FullscreenIcon on={full.on} />
++              </button>
++            )}
++            {actions}
++          </div>
+         </div>
+       </div>
+       {strip && (
+@@ -162,13 +199,13 @@ export default function NoteScreen({
+       )}
+       <div className="flex min-h-0 flex-1">
+         <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">
+-          <div className={`mx-auto flex w-full ${span} justify-center gap-6 px-4 py-3`}>
++          <div className={`mx-auto flex w-full ${span} justify-center gap-6 px-4 py-3 ${fill ? "min-h-full" : ""}`}>
+             {side && (
+               <aside data-note-side="" className="hidden w-52 flex-none min-[900px]:block">
+                 {side}
+               </aside>
+             )}
+-            <div className={`min-w-0 space-y-3 ${wide ? "w-full max-w-[860px]" : "w-full"}`}>{children}</div>
++            <div className={`min-w-0 space-y-3 ${wide ? "w-full max-w-[860px]" : "w-full"} ${fill ? "flex flex-col" : ""}`}>{children}</div>
+           </div>
+         </div>
+         {aside && (
+diff --git a/src/components/notes/NoteWriter.test.tsx b/src/components/notes/NoteWriter.test.tsx
+index 43402f1..fd42370 100644
+--- a/src/components/notes/NoteWriter.test.tsx
++++ b/src/components/notes/NoteWriter.test.tsx
+@@ -158,6 +158,18 @@ describe("NoteWriter: the screen", () => {
+     expect(within(screenEl()).getByText("Tue 6 Jul · 14:00–16:30")).toBeInTheDocument();
+   });
+ 
++  it("the writing box reaches the bottom of the screen", async () => {
++    write({ note: serverNote() });
++    const text = await box();
++    const editor = screen.getByRole("toolbar", { name: "Formatting" }).parentElement as HTMLElement;
++    expect(editor.className).toContain("flex-1");
++    expect(text.className).toMatch(/(^|\s)flex-1(\s|$)/);
++    // The page column it sits in is as tall as the body, and a column, so flex-1 means down to the bottom bar.
++    const page = editor.parentElement as HTMLElement;
++    expect(page.className).toContain("flex flex-col");
++    expect((page.parentElement as HTMLElement).className).toContain("min-h-full");
++  });
++
+   it("opens with the note's text on a saved note, and only then the editor", async () => {
+     write({ note: serverNote() });
+     expect(await box()).toHaveTextContent("Saved text");
+diff --git a/src/components/notes/NoteWriter.tsx b/src/components/notes/NoteWriter.tsx
+index e434b95..baded17 100644
+--- a/src/components/notes/NoteWriter.tsx
++++ b/src/components/notes/NoteWriter.tsx
+@@ -347,6 +347,7 @@ export default function NoteWriter({
+       when={visit.when}
+       surface={surface}
+       wide
++      fill
+       onClose={() => void leave("close")}
+       closeDisabled={busy}
+       // From 900 px the bar reads: the note type, Share with host, the save line, then Done and More; below that the first two are in More.
+@@ -441,7 +442,7 @@ export default function NoteWriter({
+           {note && crop && (cropOpen || note.template === "crop-report") && (
+             <CropEstimateBox note={note} visitDay={crop.visitDay} companyName={crop.companyName} surface={surface} timeZone={timeZone} startOpen onAdded={onChanged} />
+           )}
+-          <LazyNoteEditor value={doc} onChange={edit} editable={!leaving} surface={surface} placeholder="Write your note…" handleRef={editorHandle} onCursor={setCursor} noteId={noteId} />
++          <LazyNoteEditor value={doc} onChange={edit} editable={!leaving} surface={surface} placeholder="Write your note…" handleRef={editorHandle} onCursor={setCursor} noteId={noteId} fill />
+           <NotePhotos
+             noteId={session.onServer ? noteId : null}
+             photos={note?.photos ?? []}
+diff --git a/src/components/notes/tone.ts b/src/components/notes/tone.ts
+index 749ed66..0572167 100644
+--- a/src/components/notes/tone.ts
++++ b/src/components/notes/tone.ts
+@@ -79,3 +79,6 @@ export const TAP = "[@media(hover:none)]:min-h-11";
+ 
+ /** 16px text in fields on touch screens, so iOS doesn't zoom the page when one is tapped. */
+ export const NO_ZOOM = "[@media(hover:none)]:text-base";
++
++/** The writing box on the note screen: it takes the height the page column has left, and never less than half the screen. */
++export const FILL = "flex min-h-[50dvh] flex-1 flex-col";
+diff --git a/src/components/notes/useFullscreen.ts b/src/components/notes/useFullscreen.ts
+new file mode 100644
+index 0000000..214831b
+--- /dev/null
++++ b/src/components/notes/useFullscreen.ts
+@@ -0,0 +1,87 @@
++"use client";
++
++import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
++
++// The browser's own full screen (the Fullscreen API), for the whole page: its bars and tabs go, the note keeps the
++// screen. The whole page, not the note screen's box, so menus and the photo viewer, portaled onto the body, still show.
++// Safari before 16.4 has only the webkit names. iPhone Safari has neither for a page: the button isn't shown there.
++
++type FullDoc = Document & {
++  webkitFullscreenEnabled?: boolean;
++  webkitFullscreenElement?: Element | null;
++  webkitExitFullscreen?: () => Promise<void> | void;
++};
++type FullEl = HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void };
++
++const EVENTS = ["fullscreenchange", "webkitfullscreenchange"] as const;
++
++function subscribe(onChange: () => void) {
++  for (const e of EVENTS) document.addEventListener(e, onChange);
++  return () => {
++    for (const e of EVENTS) document.removeEventListener(e, onChange);
++  };
++}
++
++const isOn = () => {
++  const d = document as FullDoc;
++  return Boolean(d.fullscreenElement ?? d.webkitFullscreenElement);
++};
++
++const canGo = () => {
++  const d = document as FullDoc;
++  const el = d.documentElement as FullEl;
++  return Boolean((d.fullscreenEnabled || d.webkitFullscreenEnabled) && (el.requestFullscreen || el.webkitRequestFullscreen));
++};
++
++const never = () => () => {};
++
++/** A refusal (no user gesture, a policy) is not an error to show: the page simply stays as it was. */
++function settle(run: (() => Promise<void> | void) | undefined, self: object): Promise<void> {
++  if (!run) return Promise.resolve();
++  try {
++    return Promise.resolve(run.call(self)).catch(() => {});
++  } catch {
++    return Promise.resolve();
++  }
++}
++
++function leave(): Promise<void> {
++  const d = document as FullDoc;
++  return settle(d.exitFullscreen ?? d.webkitExitFullscreen, d);
++}
++
++/**
++ * Whether the page can go full screen, whether it is, and a toggle. Full screen this hook entered is left when the
++ * component goes (the note closes); full screen something else entered is left alone.
++ */
++export function useFullscreen(): { supported: boolean; on: boolean; toggle: () => void } {
++  const on = useSyncExternalStore(subscribe, isOn, () => false);
++  const supported = useSyncExternalStore(never, canGo, () => false);
++  const mine = useRef(false);
++
++  useEffect(() => {
++    if (!on) mine.current = false;
++  }, [on]);
++
++  useEffect(
++    () => () => {
++      if (mine.current && isOn()) void leave();
++    },
++    [],
++  );
++
++  const toggle = useCallback(() => {
++    if (isOn()) {
++      mine.current = false;
++      void leave();
++      return;
++    }
++    const el = document.documentElement as FullEl;
++    mine.current = true;
++    void settle(el.requestFullscreen ?? el.webkitRequestFullscreen, el).then(() => {
++      if (!isOn()) mine.current = false;
++    });
++  }, []);
++
++  return { supported, on, toggle };
++}
+-- 
+2.43.0
+
