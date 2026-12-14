@@ -1,7 +1,7 @@
 From 5e114b536beaedc724788ccc2538284bef8382a1 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 14 Dec 2026 18:57:57 +0000
-Subject: [PATCH 1/3] feat(notes): a live slice of a recording is typed up, in
+Subject: [PATCH 1/4] feat(notes): a live slice of a recording is typed up, in
  English too, with points by section
 
 POST /api/visit-notes/live takes 15 seconds of audio and the note's section
@@ -706,7 +706,7 @@ index 0000000..13dca6d
 From ad63572c621f7ce052e1c13f80cff770601e9b9d Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 14 Dec 2026 19:01:30 +0000
-Subject: [PATCH 2/3] feat(notes): live slices from the recorder, sent in order
+Subject: [PATCH 2/4] feat(notes): live slices from the recorder, sent in order
  and kept on the device
 
 The recorder can run a second, short recorder on the same microphone and hand
@@ -1622,7 +1622,7 @@ index 0000000..bcb9673
 From 19f80f673f7b0a8373aa089a3e0963c435fa8dd0 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 14 Dec 2026 19:06:23 +0000
-Subject: [PATCH 3/3] feat(notes): the Live panel beside the page while
+Subject: [PATCH 3/4] feat(notes): the Live panel beside the page while
  recording
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
@@ -2311,6 +2311,335 @@ index be98696..facf8d6 100644
        if (over) return;
        if (!mounted.current) {
          void started.stop();
+-- 
+2.43.0
+
+
+From 95cefd0f3cf3aa4cba77365134c06c263bf9aca9 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 19:14:49 +0000
+Subject: [PATCH 4/4] feat(notes): a section of live suggestions folds by its
+ heading
+
+As sections fold in the note: the heading's arrow hides that section's
+points (its count stays beside the title), and what is folded is
+remembered on the device for the note.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01SZG4PdEbVfQQngnTkZQRNo
+---
+ .../2026-12-14-live-transcript-design.md      |   3 +
+ src/components/notes/LivePanel.test.tsx       |  34 ++++-
+ src/components/notes/LivePanel.tsx            | 137 ++++++++++++++----
+ src/components/notes/NoteWriter.tsx           |   1 +
+ 4 files changed, 143 insertions(+), 32 deletions(-)
+
+diff --git a/docs/superpowers/specs/2026-12-14-live-transcript-design.md b/docs/superpowers/specs/2026-12-14-live-transcript-design.md
+index 71f83f4..ae78e9d 100644
+--- a/docs/superpowers/specs/2026-12-14-live-transcript-design.md
++++ b/docs/superpowers/specs/2026-12-14-live-transcript-design.md
+@@ -5,6 +5,8 @@ Status: decided by Daniel on 2026-12-14, in chat, after trying the note page on
+ - "recording could be transcribing instantly and translating? Saving and auto organizing into sections as we go"
+ - Translation: "Translate always into English yes", with the language worked out by itself.
+ - What the AI picks out: "Ai into side panel". Nothing goes into the note until he taps it.
++- A section of suggestions can be hidden: "if in sections, I can click to hide it".
++- It goes live as soon as it is ready ("Yes"), for the meetings that week.
+ 
+ Everything else is Claude's call. This builds on the [note page](2026-12-13-notes-page-design.md) and changes none of its rules: the note, its recordings and their transcripts after upload work as they do.
+ 
+@@ -60,6 +62,7 @@ The live transcript is a help during the meeting, not the record. The 5-minute p
+ - Two tabs: **Transcript** (open first) and **Suggestions**, with the number waiting.
+   - Transcript: the lines in order, the time each slice started, the original line, and the English under it in a quieter colour. It follows the newest line unless you have scrolled up.
+   - Suggestions: grouped by section, in the note's section order, then new section titles. Each point has **Add** and **×**. **Add all** per section.
++  - Tapping a section's heading folds it (its count stays beside the title) and tapping again unfolds it, as sections fold in the note. What is folded is remembered on the device for that note.
+ - Under the tabs, one line says where it stands: "Listening…", "Typing up…", the no-signal line, or nothing.
+ 
+ ### Adding a point
+diff --git a/src/components/notes/LivePanel.test.tsx b/src/components/notes/LivePanel.test.tsx
+index 2d43af2..e78b695 100644
+--- a/src/components/notes/LivePanel.test.tsx
++++ b/src/components/notes/LivePanel.test.tsx
+@@ -1,9 +1,9 @@
+ // @vitest-environment jsdom
+ import { fireEvent, render, screen, within } from "@testing-library/react";
+-import { describe, expect, it, vi } from "vitest";
++import { beforeEach, describe, expect, it, vi } from "vitest";
+ import type { LivePoint } from "@/lib/notes/live-store";
+ import { LIVE_COPY, type LiveStatus } from "@/lib/notes/use-live-transcript";
+-import LivePanel, { groupPoints, PANEL_COPY } from "./LivePanel";
++import LivePanel, { groupPoints, liveFoldKey, PANEL_COPY } from "./LivePanel";
+ 
+ const AT = Date.parse("2027-07-09T13:00:00Z"); // 10:00 in São Paulo
+ const point = (id: string, section: string, text = id): LivePoint => ({ id, at: AT, section, text });
+@@ -22,6 +22,7 @@ function show(o: { points?: LivePoint[]; status?: LiveStatus; lines?: typeof LIN
+       points={o.points ?? []}
+       status={o.status ?? "listening"}
+       sections={["Crop and volumes", "Quality"]}
++      noteId="n1"
+       surface="trip"
+       timeZone="America/Sao_Paulo"
+       sheet={o.sheet}
+@@ -43,6 +44,8 @@ describe("groupPoints", () => {
+ });
+ 
+ describe("LivePanel", () => {
++  beforeEach(() => localStorage.clear());
++
+   it("opens on the transcript: each line as said, English under the ones that weren't, the time when the minute changes", () => {
+     show();
+     expect(screen.getByRole("tab", { name: "Transcript" })).toHaveAttribute("aria-selected", "true");
+@@ -58,7 +61,7 @@ describe("LivePanel", () => {
+     const cases: [LiveStatus, string][] = [["listening", LIVE_COPY.listening], ["typing", LIVE_COPY.typing], ["offline", LIVE_COPY.offline], ["failed", LIVE_COPY.failed]];
+     for (const [status, copy] of cases) {
+       const { unmount } = render(
+-        <LivePanel lines={[]} points={[]} status={status} sections={[]} surface="calendar" timeZone="UTC" onAdd={vi.fn()} onDismiss={vi.fn()} onClose={vi.fn()} />,
++        <LivePanel lines={[]} points={[]} status={status} sections={[]} noteId="n1" surface="calendar" timeZone="UTC" onAdd={vi.fn()} onDismiss={vi.fn()} onClose={vi.fn()} />,
+       );
+       expect(screen.getByRole("status")).toHaveTextContent(copy);
+       unmount();
+@@ -96,4 +99,29 @@ describe("LivePanel", () => {
+     fireEvent.click(screen.getByRole("button", { name: "Close" }));
+     expect(sheet.onClose).toHaveBeenCalled();
+   });
++
++  it("folds a section of suggestions by its heading, and remembers it on the device for the note", () => {
++    const points = [point("q1", "Quality", "Clean cups."), point("q2", "Quality", "Big beans."), point("c1", "Crop and volumes", "Late harvest.")];
++    show({ points });
++    fireEvent.click(screen.getByRole("tab", { name: /Suggestions/ }));
++    const quality = screen.getByRole("button", { name: /^Quality/ });
++    expect(quality).toHaveAttribute("aria-expanded", "true");
++    fireEvent.click(quality);
++    expect(quality).toHaveAttribute("aria-expanded", "false");
++    expect(quality).toHaveTextContent("Quality· 2");
++    expect(screen.queryByText("Clean cups.")).toBeNull();
++    expect(screen.queryByRole("button", { name: "Add all" })).toBeNull();
++    expect(screen.getByText("Late harvest.")).toBeInTheDocument();
++    expect(JSON.parse(localStorage.getItem(liveFoldKey("n1"))!)).toEqual(["quality"]);
++  });
++
++  it("opens folded what was folded before, and unfolds with a second click", () => {
++    localStorage.setItem(liveFoldKey("n1"), JSON.stringify(["quality"]));
++    show({ points: [point("q1", "Quality", "Clean cups.")] });
++    fireEvent.click(screen.getByRole("tab", { name: /Suggestions/ }));
++    expect(screen.queryByText("Clean cups.")).toBeNull();
++    fireEvent.click(screen.getByRole("button", { name: /^Quality/ }));
++    expect(screen.getByText("Clean cups.")).toBeInTheDocument();
++    expect(localStorage.getItem(liveFoldKey("n1"))).toBeNull();
++  });
+ });
+diff --git a/src/components/notes/LivePanel.tsx b/src/components/notes/LivePanel.tsx
+index cba5212..5ff793c 100644
+--- a/src/components/notes/LivePanel.tsx
++++ b/src/components/notes/LivePanel.tsx
+@@ -18,6 +18,46 @@ export const PANEL_COPY = {
+   close: "Close",
+ };
+ 
++/** localStorage key for the suggestion sections folded in one note's Live panel on this device. */
++export const liveFoldKey = (noteId: string) => `trips:live-fold:${noteId}`;
++
++function readLiveFolded(noteId: string): Set<string> {
++  try {
++    const parsed: unknown = JSON.parse(localStorage.getItem(liveFoldKey(noteId)) ?? "[]");
++    return Array.isArray(parsed) && parsed.every((x) => typeof x === "string") ? new Set(parsed as string[]) : new Set();
++  } catch {
++    return new Set();
++  }
++}
++
++function writeLiveFolded(noteId: string, folded: Set<string>): void {
++  try {
++    if (folded.size === 0) localStorage.removeItem(liveFoldKey(noteId));
++    else localStorage.setItem(liveFoldKey(noteId), JSON.stringify([...folded]));
++  } catch {
++    // Folded for now, forgotten with the page: folding is a convenience.
++  }
++}
++
++function Chevron({ open }: { open: boolean }) {
++  return (
++    <svg
++      width="14"
++      height="14"
++      viewBox="0 0 24 24"
++      fill="none"
++      stroke="currentColor"
++      strokeWidth="2.5"
++      strokeLinecap="round"
++      strokeLinejoin="round"
++      aria-hidden="true"
++      className={`flex-none transition-transform motion-reduce:transition-none ${open ? "" : "-rotate-90"}`}
++    >
++      <path d="M6 9l6 6 6-6" />
++    </svg>
++  );
++}
++
+ const clock = (at: number, timeZone: string) => formatNoteTime(new Date(at).toISOString(), timeZone).split(", ")[1] ?? "";
+ const norm = (s: string) => s.trim().toLowerCase();
+ 
+@@ -45,6 +85,7 @@ export default function LivePanel({
+   points,
+   status,
+   sections,
++  noteId,
+   surface,
+   timeZone,
+   sheet = false,
+@@ -57,6 +98,8 @@ export default function LivePanel({
+   status: LiveStatus;
+   /** The note's section titles, in order. */
+   sections: string[];
++  /** Which note: the suggestion sections folded here are remembered on the device for it. */
++  noteId: string;
+   surface: NotesSurface;
+   /** The trip's clock, for when each line was said. */
+   timeZone: string;
+@@ -68,6 +111,15 @@ export default function LivePanel({
+   const tone = TONES[surface];
+   const [tab, setTab] = useState<"transcript" | "suggestions">("transcript");
+   const groups = useMemo(() => groupPoints(points, sections), [points, sections]);
++  // A section of suggestions folds by its heading, as sections fold in the note; read once per note.
++  const [folded, setFolded] = useState<{ noteId: string; set: Set<string> }>(() => ({ noteId, set: readLiveFolded(noteId) }));
++  const shut = folded.noteId === noteId ? folded.set : readLiveFolded(noteId);
++  const toggle = (key: string) => {
++    const next = new Set(shut);
++    if (!next.delete(key)) next.add(key);
++    writeLiveFolded(noteId, next);
++    setFolded({ noteId, set: next });
++  };
+   const scroller = useRef<HTMLDivElement>(null);
+   // Follows the newest line, unless the reader has scrolled up to read back.
+   const following = useRef(true);
+@@ -79,7 +131,7 @@ export default function LivePanel({
+     following.current = true;
+   }, [tab]);
+ 
+-  const note = status === "listening" ? LIVE_COPY.listening : status === "typing" ? LIVE_COPY.typing : status === "offline" ? LIVE_COPY.offline : status === "failed" ? LIVE_COPY.failed : "";
++  const note = status === "idle" ? "" : LIVE_COPY[status];
+   const tabClass = (on: boolean) => `rounded-md px-2.5 py-1 text-xs font-medium ${on ? `${tone.chip} font-semibold` : tone.ink2} ${TAP}`;
+   const small = `rounded-md px-2 py-1 text-xs font-medium ${tone.secondary} ${TAP}`;
+ 
+@@ -91,7 +143,13 @@ export default function LivePanel({
+           <button type="button" role="tab" aria-selected={tab === "transcript"} onClick={() => setTab("transcript")} className={tabClass(tab === "transcript")}>
+             {PANEL_COPY.transcript}
+           </button>
+-          <button type="button" role="tab" aria-selected={tab === "suggestions"} onClick={() => setTab("suggestions")} className={tabClass(tab === "suggestions")}>
++          <button
++            type="button"
++            role="tab"
++            aria-selected={tab === "suggestions"}
++            onClick={() => setTab("suggestions")}
++            className={tabClass(tab === "suggestions")}
++          >
+             {PANEL_COPY.suggestions}
+             {points.length > 0 && <span className="ml-1 tabular-nums">· {points.length}</span>}
+           </button>
+@@ -101,7 +159,11 @@ export default function LivePanel({
+           {sheet ? PANEL_COPY.close : PANEL_COPY.hide}
+         </button>
+       </div>
+-      <p role="status" aria-live="polite" className={`flex-none px-3 pb-1.5 text-xs empty:hidden ${status === "offline" || status === "failed" ? tone.error : tone.dim}`}>
++      <p
++        role="status"
++        aria-live="polite"
++        className={`flex-none px-3 pb-1.5 text-xs empty:hidden ${status === "offline" || status === "failed" ? tone.error : tone.dim}`}
++      >
+         {note}
+       </p>
+       <div
+@@ -140,36 +202,53 @@ export default function LivePanel({
+           <p className={`text-xs ${tone.dim}`}>{PANEL_COPY.noPoints}</p>
+         ) : (
+           <div className="space-y-3">
+-            {groups.map((g) => (
+-              <div key={g.section}>
+-                <div className="mb-1 flex items-center gap-2">
+-                  <h3 className={`min-w-0 flex-1 truncate text-xs font-semibold uppercase tracking-wide ${tone.dim}`}>{g.section}</h3>
+-                  {g.points.length > 1 && (
+-                    <button type="button" onClick={() => onAdd(g.points.map((p) => p.id))} className={small}>
+-                      {PANEL_COPY.addAll}
+-                    </button>
+-                  )}
+-                </div>
+-                <ul className="space-y-1.5">
+-                  {g.points.map((p) => (
+-                    <li key={p.id} className={`flex items-start gap-1.5 rounded-md border px-2 py-1.5 ${tone.line}`}>
+-                      <p className={`min-w-0 flex-1 text-sm leading-snug ${tone.ink}`}>{p.text}</p>
+-                      <button type="button" onClick={() => onAdd([p.id])} className={`flex-none ${small}`}>
+-                        {PANEL_COPY.add}
+-                      </button>
++            {groups.map((g) => {
++              const key = norm(g.section);
++              const open = !shut.has(key);
++              return (
++                <div key={key}>
++                  <div className="mb-1 flex items-center gap-2">
++                    <h3 className="min-w-0 flex-1">
+                       <button
+                         type="button"
+-                        aria-label={`Drop: ${p.text}`}
+-                        onClick={() => onDismiss([p.id])}
+-                        className={`grid w-7 flex-none place-items-center rounded-md py-1 text-sm ${tone.dim} ${TAP}`}
++                        aria-expanded={open}
++                        onClick={() => toggle(key)}
++                        className={`flex w-full min-w-0 items-center gap-1 rounded-md py-1 text-left text-xs font-semibold uppercase tracking-wide ${tone.dim} ${TAP}`}
+                       >
+-                        ×
++                        <Chevron open={open} />
++                        <span className="truncate">{g.section}</span>
++                        {!open && <span className="flex-none font-normal normal-case tabular-nums">· {g.points.length}</span>}
++                      </button>
++                    </h3>
++                    {open && g.points.length > 1 && (
++                      <button type="button" onClick={() => onAdd(g.points.map((p) => p.id))} className={small}>
++                        {PANEL_COPY.addAll}
+                       </button>
+-                    </li>
+-                  ))}
+-                </ul>
+-              </div>
+-            ))}
++                    )}
++                  </div>
++                  {open && (
++                    <ul className="space-y-1.5">
++                      {g.points.map((p) => (
++                        <li key={p.id} className={`flex items-start gap-1.5 rounded-md border px-2 py-1.5 ${tone.line}`}>
++                          <p className={`min-w-0 flex-1 text-sm leading-snug ${tone.ink}`}>{p.text}</p>
++                          <button type="button" onClick={() => onAdd([p.id])} className={`flex-none ${small}`}>
++                            {PANEL_COPY.add}
++                          </button>
++                          <button
++                            type="button"
++                            aria-label={`Drop: ${p.text}`}
++                            onClick={() => onDismiss([p.id])}
++                            className={`grid w-7 flex-none place-items-center rounded-md py-1 text-sm ${tone.dim} ${TAP}`}
++                          >
++                            ×
++                          </button>
++                        </li>
++                      ))}
++                    </ul>
++                  )}
++                </div>
++              );
++            })}
+           </div>
+         )}
+       </div>
+diff --git a/src/components/notes/NoteWriter.tsx b/src/components/notes/NoteWriter.tsx
+index 978240f..e434b95 100644
+--- a/src/components/notes/NoteWriter.tsx
++++ b/src/components/notes/NoteWriter.tsx
+@@ -320,6 +320,7 @@ export default function NoteWriter({
+       points={live.points}
+       status={live.status}
+       sections={sectionTitles}
++      noteId={noteId}
+       surface={surface}
+       timeZone={timeZone}
+       sheet={sheet}
 -- 
 2.43.0
 
